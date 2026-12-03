@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,6 +11,10 @@ use tokio_tungstenite::connect_async;
 use tungstenite::{client::IntoClientRequest, Message};
 use url::Url;
 
+use crate::book_check::{
+    self, event_line, resync_frames, strict_f64, venue_top, Action, Event, SocketBudget, Top,
+    CHECK_TICK_MS, PER_TOKEN_RESYNC,
+};
 use crate::types::PolyTokenBook;
 use venue_core::book::{
     as_f64_lenient, now_ms, now_us, parse_levels, sort_levels, upsert_level, ws_debug, FeedStamp,
@@ -127,6 +131,18 @@ pub async fn run_poly_ws(books: Arc<PolyBooks>, mut deltas: mpsc::UnboundedRecei
         map.chunk_count(),
         CHUNK_SIZE
     );
+
+    // POLY_BOOK_CHECK BC§4.8: the hourly summary, from its own task. Not a branch of the `select!`
+    // below: `next_batch` is not cancel-safe during its debounce, and an hourly branch winning
+    // there would drop the deltas it had already taken.
+    set.spawn(async {
+        let mut hour = time::interval(Duration::from_secs(3600));
+        hour.tick().await; // the first tick is instant; skip it
+        loop {
+            hour.tick().await;
+            check_log(&book_check::take_counts().summary_line());
+        }
+    });
 
     loop {
         tokio::select! {
@@ -317,6 +333,8 @@ async fn run_one_connection(
     // next unrelated market add.
     let mut pruned_here: HashSet<String> = HashSet::new();
     let mut backoff = Duration::from_secs(1);
+    // POLY_BOOK_CHECK D-N: this socket's resync budget. Owned here so it lives across reconnects.
+    let mut budget = SocketBudget::default();
 
     loop {
         if let Some(rx) = assigned.as_mut() {
@@ -368,7 +386,8 @@ async fn run_one_connection(
         // Filled in by `snapshot_watch` when the deadline fires, and only then: a socket that died
         // before the deadline tells us nothing about any token, and must not cost anyone a strike.
         let verdict: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-        let outcome = connect_and_run(&conn, &live, &books, &verdict, assigned.as_mut()).await;
+        let outcome =
+            connect_and_run(&conn, &live, &books, &verdict, assigned.as_mut(), &mut budget).await;
 
         if let Some(missing) = verdict.into_inner() {
             // Stop quoting anything the venue declined to confirm, now rather than at the fifth
@@ -631,6 +650,7 @@ async fn connect_and_run(
     books: &PolyBooks,
     verdict: &Mutex<Option<HashSet<String>>>,
     assigned: Option<&mut watch::Receiver<Arc<Vec<String>>>>,
+    budget: &mut SocketBudget,
 ) -> Result<()> {
     let ws_url = Url::parse(WS_URL)?;
 
@@ -712,10 +732,177 @@ async fn connect_and_run(
             );
             Ok(())
         }
+        // POLY_BOOK_CHECK BC§4.6: the check asked for a reconnect (it logged why). `Ok`, as the
+        // reassignment arm, so the caller reconnects after 1 s with no backoff.
+        _reason = check_watch(conn, asset_ids, books, &*write, budget) => Ok(()),
     };
 
     ping_task.abort();
     result
+}
+
+/// POLY_BOOK_CHECK P-3: every CHECK_TICK_MS, run each busy token's check; send its resync frames, or
+/// ask for a reconnect. Resolves only when the socket must reconnect, with the reason.
+async fn check_watch<W>(
+    conn: &str,
+    asset_ids: &[String],
+    books: &PolyBooks,
+    write: &Mutex<W>,
+    budget: &mut SocketBudget,
+) -> String
+where
+    W: Sink<Message> + Unpin,
+    W::Error: std::fmt::Display,
+{
+    let custom = RESOLVED_SINK.get().is_some();
+    check_on_connect(asset_ids, books, now_ms());
+    let mut tick = time::interval(Duration::from_millis(CHECK_TICK_MS));
+    tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+    tick.tick().await; // the first tick is instant; skip it, so the first check is after the books
+    loop {
+        tick.tick().await;
+        if let Some(reason) =
+            check_tick(conn, asset_ids, books, write, budget, custom, now_ms()).await
+        {
+            return reason;
+        }
+    }
+}
+
+/// The socket has just connected and subscribed: every busy token on it gets its initial `book`
+/// now, which is the fresh one. So a `Wrong` or `Resyncing` token's time-out counts from this
+/// connect (`reconnecting`), and that book clears it (BC§4.6).
+fn check_on_connect(asset_ids: &[String], books: &PolyBooks, now: u64) {
+    for id in asset_ids {
+        let Some(token) = books.routed(id) else { continue };
+        if token.check.is_busy() {
+            token.check.reconnecting(now);
+        }
+    }
+}
+
+/// One tick of [`check_watch`] at `now`. `Some(reason)` when the socket must reconnect.
+///
+/// `write` is any sink of frames: the socket's write half, or a `Vec` in the tests. Each frame
+/// takes the write lock on its own, as the ping task does. No lock is held across a `BookCheck`
+/// call: our top is copied out first (BC-T5).
+async fn check_tick<W>(
+    conn: &str,
+    asset_ids: &[String],
+    books: &PolyBooks,
+    write: &Mutex<W>,
+    budget: &mut SocketBudget,
+    custom: bool,
+    now: u64,
+) -> Option<String>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: std::fmt::Display,
+{
+    for id in asset_ids {
+        // BC-T10: only the busy tokens are visited.
+        let Some(token) = books.routed(id) else { continue };
+        if !token.check.is_busy() {
+            continue;
+        }
+        let ours = our_top(&token).await;
+        let was_wrong = token.check.is_wrong();
+        let (events, action) = token.check.tick(ours, now);
+        log_check_events(conn, &token.label, &events);
+        if token.check.is_wrong() != was_wrong {
+            token.notify();
+        }
+        match action {
+            None => {}
+            Some(Action::Resync) => {
+                if PER_TOKEN_RESYNC && budget.allow_token(now) {
+                    let frames = resync_frames(id, custom);
+                    for frame in &frames {
+                        if let Err(e) = write.lock().await.send(Message::Text(frame.clone())).await
+                        {
+                            let reason = format!("a resync frame could not be sent: {e}");
+                            check_log(&format!("[poly-ws#{conn}] book check : {reason}"));
+                            return Some(reason);
+                        }
+                    }
+                    budget.note_token(now);
+                    token.check.resync_sent(now);
+                    check_log(&format!(
+                        "[poly-ws#{conn}] book check : {} — resubscribe sent ({} frame(s))",
+                        token.label,
+                        frames.len()
+                    ));
+                } else if budget.allow_reconnect(now) {
+                    let reason = if PER_TOKEN_RESYNC {
+                        "socket limit"
+                    } else {
+                        "per-token resubscribe is off"
+                    };
+                    return Some(reconnect_for_check(conn, asset_ids, books, budget, now, reason));
+                }
+                // Otherwise wait: the token stays wrong, and the next tick asks again.
+            }
+            Some(Action::Reconnect) if budget.allow_reconnect(now) => {
+                let reason = "no fresh book after the resubscribe";
+                return Some(reconnect_for_check(conn, asset_ids, books, budget, now, reason));
+            }
+            // A time-out with no reconnect left in the budget: wait, as above.
+            Some(Action::Reconnect) => {}
+        }
+    }
+    None
+}
+
+/// BC§4.6: the socket reconnects for the check. Every busy token learns its next `book` is the
+/// fresh one; the budget notes the reconnect. Never `deactivate`, `blank_books` or `pending`
+/// (BC-T3): the new socket's `book`s must be routed.
+fn reconnect_for_check(
+    conn: &str,
+    asset_ids: &[String],
+    books: &PolyBooks,
+    budget: &mut SocketBudget,
+    now: u64,
+    reason: &str,
+) -> String {
+    let mut wrong = Vec::new();
+    for id in asset_ids {
+        let Some(token) = books.routed(id) else { continue };
+        if !token.check.is_busy() {
+            continue;
+        }
+        token.check.reconnecting(now);
+        if token.check.is_wrong() {
+            wrong.push(id.clone());
+        }
+    }
+    budget.note_reconnect(now);
+    book_check::count_reconnect();
+    check_log(&format!(
+        "[poly-ws#{conn}] book check : reconnecting the socket for {} token(s) ({reason}): {}",
+        wrong.len(),
+        describe_assets(&wrong, books, MAX_NAMED_ASSETS)
+    ));
+    reason.to_string()
+}
+
+/// POLY_BOOK_CHECK D-F: the daemon passes on an engine's "this token's book is wrong". Marks the
+/// token wrong at once and wakes every market on it; the token's socket starts the resync on its
+/// next tick. `false` when the token is unknown, or already wrong (nothing changed).
+pub fn report_book_wrong(books: &PolyBooks, asset_id: &str, why: &str) -> bool {
+    // `unit`, not `routed`: a report for a token that has just left is harmless, and its tick
+    // never runs.
+    let Some(token) = books.unit(asset_id) else {
+        return false;
+    };
+    if !token.check.report(why, now_ms()) {
+        return false;
+    }
+    token.notify();
+    check_log(&format!(
+        "[poly-ws] book check : {} — reported wrong ({why}) → stale; resubscribing",
+        token.label
+    ));
+    true
 }
 
 /// Resolve when this connection's chunk assignment changes. A connection with no chunk — rehab —
@@ -837,6 +1024,9 @@ where
                     if let Err(e) = handle_message(&s, books, pending, recv_us).await {
                         eprintln!("[{}] : [poly-ws#{conn}] handle error: {e}", get_timestamp_ist());
                     }
+                } else {
+                    // POLY_BOOK_CHECK D-G: no longer dropped in silence.
+                    book_check::count_non_utf8();
                 }
             }
             Message::Close(frame) => {
@@ -860,7 +1050,20 @@ async fn handle_message(
 ) -> Result<()> {
     let value: Value = match serde_json::from_str(text) {
         Ok(v) => v,
-        Err(_) => return Ok(()),
+        Err(_) => {
+            // POLY_BOOK_CHECK D-G: counted and logged, not dropped in silence.
+            if text != "PONG" {
+                book_check::count_non_json();
+                if once_a_minute(&NON_JSON_LOGGED, recv_us / 1_000) {
+                    let head: String = text.chars().take(120).collect();
+                    check_log(&format!(
+                        "[poly-ws] book check : a frame that is not JSON ({} bytes): {head}",
+                        text.len()
+                    ));
+                }
+            }
+            return Ok(());
+        }
     };
 
     match value {
@@ -991,6 +1194,9 @@ async fn apply_book_snapshot(book: &Value, books: &PolyBooks, recv_us: u64) -> R
 
     sort_levels(&token.bids, &token.asks).await;
     token.stamp.set(FeedStamp { venue_ms: event_ms(book), recv_us });
+    // POLY_BOOK_CHECK BC§4.5: a fresh book clears a wrong token (not a held one, P-6).
+    let events = token.check.on_snapshot(recv_us / 1_000);
+    log_check_events("", &token.label, &events);
     token.notify();
     Ok(())
 }
@@ -1019,13 +1225,43 @@ async fn apply_price_change(event: &Value, books: &PolyBooks, recv_us: u64) -> R
         return Ok(());
     };
 
+    // POLY_BOOK_CHECK: the check's clock is when this process read the frame.
+    let now = recv_us / 1_000;
     for (asset_id, change) in changes {
         let Some(token) = books.routed(&asset_id) else {
             continue;
         };
-        let price = as_f64_lenient(&change["price"]);
-        let size = as_f64_lenient(&change["size"]);
-        let side = change["side"].as_str().unwrap_or("");
+        // P-1: an entry that does not parse strictly is skipped and counted, never applied.
+        let (price, size, side) = match strict_entry(change) {
+            Ok(entry) => entry,
+            Err(what) => {
+                book_check::count_bad_entry();
+                if once_a_minute(&BAD_ENTRY_LOGGED, now) {
+                    let entry: String = change.to_string().chars().take(200).collect();
+                    check_log(&format!(
+                        "[poly-ws] book check : skipped a price_change entry ({what}) for {}: {entry}",
+                        token.label
+                    ));
+                }
+                continue;
+            }
+        };
+
+        // BC§4.3: the batch, before the upsert. A later timestamp closes the open batch on the
+        // book as the previous batch left it; an earlier one (P-9) is applied but not judged.
+        let mut note = venue_ms != 0;
+        if venue_ms == 0 {
+            book_check::count_no_ts();
+        } else if let Some(open) = token.check.open_ts() {
+            if venue_ms > open {
+                let ours = our_top(&token).await;
+                let events = token.check.close_batch(ours, now);
+                log_check_events("", &token.label, &events);
+            } else if venue_ms < open {
+                book_check::count_out_of_order();
+                note = false;
+            }
+        }
 
         let levels = if side.eq_ignore_ascii_case("BUY") {
             &token.bids
@@ -1040,9 +1276,70 @@ async fn apply_price_change(event: &Value, books: &PolyBooks, recv_us: u64) -> R
         sort_levels(&token.bids, &token.asks).await;
         token.stamp.set(FeedStamp { venue_ms, recv_us });
         token.notify();
+
+        if note {
+            let theirs = venue_top(&change["best_bid"], &change["best_ask"]);
+            let hash = change["hash"].as_str().map(str::to_string);
+            token.check.note_entry(venue_ms, theirs, hash, now);
+        }
     }
 
     Ok(())
+}
+
+/// P-1: a `price_change` entry's price in (0, 1), size finite and ≥ 0, and side `BUY` or `SELL`
+/// (any case). `Err` names what failed, for the log line.
+fn strict_entry(change: &Value) -> std::result::Result<(f64, f64, &str), &'static str> {
+    let price = strict_f64(&change["price"])
+        .filter(|p| *p > 0.0 && *p < 1.0)
+        .ok_or("price not a number in (0, 1)")?;
+    let size = strict_f64(&change["size"]).filter(|s| *s >= 0.0).ok_or("size not a number ≥ 0")?;
+    let side = change["side"]
+        .as_str()
+        .filter(|s| s.eq_ignore_ascii_case("BUY") || s.eq_ignore_ascii_case("SELL"))
+        .ok_or("side not BUY or SELL")?;
+    Ok((price, size, side))
+}
+
+/// BC§4.3: our top of book, the first level of each side, read under each lock in turn. No lock
+/// is held when this returns, so the caller can hand the prices to `BookCheck` (BC-T5).
+async fn our_top(token: &PolyTokenBook) -> Top {
+    let bid = token.bids.lock().await.first().map(|l| l.price);
+    let ask = token.asks.lock().await.first().map(|l| l.price);
+    (bid, ask)
+}
+
+/// When the bad-entry line was last written, epoch ms (at most one a minute).
+static BAD_ENTRY_LOGGED: AtomicU64 = AtomicU64::new(0);
+/// When the not-JSON line was last written, epoch ms (at most one a minute).
+static NON_JSON_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+/// `true` at most once a minute per `last`, and the first time.
+fn once_a_minute(last: &AtomicU64, now: u64) -> bool {
+    let prev = last.load(Ordering::Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < 60_000 {
+        return false;
+    }
+    last.compare_exchange(prev, now.max(1), Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
+
+/// Write one book-check line (BC§4.9) to stderr and to [`book_check::CHECK_LOG`]. Tests keep the
+/// lines in memory instead of writing a log file into the crate.
+fn check_log(line: &str) {
+    eprintln!("[{}] : {line}", get_timestamp_ist());
+    #[cfg(not(test))]
+    log_event(book_check::CHECK_LOG, line);
+    #[cfg(test)]
+    tests::LOGGED.with(|l| l.borrow_mut().push(line.to_string()));
+}
+
+/// Log each event of one `BookCheck` call.
+fn log_check_events(conn: &str, label: &str, events: &[Event]) {
+    for event in events {
+        if let Some(line) = event_line(conn, label, event) {
+            check_log(&line);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1078,6 +1375,7 @@ mod tests {
             tick_size: Arc::new(Mutex::new(0.01)),
             change: vec![Arc::new(Notify::new())],
             stamp: Arc::default(),
+            check: Default::default(),
         }
     }
 
@@ -1738,5 +2036,650 @@ mod tests {
             "event_type": "best_bid_ask", "market": "0xcondition", "asset_id": "a",
             "best_bid": "0.73", "best_ask": "0.77", "spread": "0.04", "timestamp": "1795372000000",
         })
+    }
+
+    // -- POLY_BOOK_CHECK BC§4.10: BCT-10 to BCT-18 ---------------------------------------------
+
+    use crate::book_check::{counts, judge, Verdict};
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// The book-check lines `check_log` wrote on this thread (a `#[tokio::test]` runs on one).
+        pub(super) static LOGGED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn take_logged() -> Vec<String> {
+        LOGGED.with(|l| std::mem::take(&mut *l.borrow_mut()))
+    }
+
+    /// The venue timestamp of a batch received at `t`: never 0, so no batch is "without timestamp".
+    const VENUE_T0: u64 = 1_796_000_000_000;
+
+    fn book_frame(id: &str, bids: &[(&str, &str)], asks: &[(&str, &str)]) -> Value {
+        let side = |levels: &[(&str, &str)]| -> Vec<Value> {
+            levels.iter().map(|(p, s)| json!({ "price": p, "size": s })).collect()
+        };
+        json!({
+            "event_type": "book", "asset_id": id, "timestamp": VENUE_T0.to_string(),
+            "bids": side(bids), "asks": side(asks),
+        })
+    }
+
+    /// One batch of one entry, received at `t` ms, with the venue's `best_bid` / `best_ask`.
+    fn one_entry_batch(id: &str, t: u64, entry: (&str, &str, &str), best: (&str, &str)) -> Value {
+        let (price, size, side) = entry;
+        json!({
+            "event_type": "price_change",
+            "timestamp": (VENUE_T0 + t).to_string(),
+            "price_changes": [{
+                "asset_id": id, "price": price, "size": size, "side": side,
+                "hash": format!("hash{t}"), "best_bid": best.0, "best_ask": best.1,
+            }],
+        })
+    }
+
+    async fn top_of(books: &PolyBooks, id: &str) -> Top {
+        our_top(&books.unit(id).unwrap()).await
+    }
+
+    /// BCT-17's write side that is not a socket: a sink that keeps every frame it is sent.
+    #[derive(Default)]
+    struct VecSink(Vec<Message>);
+
+    impl Sink<Message> for VecSink {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(
+            mut self: std::pin::Pin<&mut Self>,
+            item: Message,
+        ) -> std::result::Result<(), Self::Error> {
+            self.0.push(item);
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The tick's inner function, with a [`VecSink`] as the write side.
+    async fn tick_at(
+        books: &PolyBooks,
+        ids: &[String],
+        sink: &Mutex<VecSink>,
+        budget: &mut SocketBudget,
+        now: u64,
+    ) -> Option<String> {
+        check_tick("7", ids, books, sink, budget, false, now).await
+    }
+
+    /// BCT-10/11/12: a snapshot, then a batch of one entry at t = 0, 300, 600 and 900 (each its
+    /// own ts), ticks every 100 ms. Asserts the slot stays fresh to t = 1,000, goes wrong at
+    /// t = 1,100 and wakes the market, and sends the resync. Then a fresh snapshot at 1,300 clears
+    /// it and wakes the market. Returns the lines logged from the first batch on.
+    async fn run_batches(
+        snapshot: Value,
+        entries: [(&str, &str, &str); 4],
+        best: [(&str, &str); 4],
+        want_first: Verdict,
+    ) -> Vec<String> {
+        let books = live_books([("y", "Hüller / YES")]);
+        let ids = ids(&["y"]);
+        let token = books.unit("y").unwrap();
+        let notify = token.change[0].clone();
+        apply_book_snapshot(&snapshot, &books, 0).await.unwrap();
+        take_logged();
+        let sink = Mutex::new(VecSink::default());
+        let mut budget = SocketBudget::default();
+
+        for t in (0..=1_000).step_by(100) {
+            if t % 300 == 0 {
+                let i = (t / 300) as usize;
+                apply_price_change(
+                    &one_entry_batch("y", t, entries[i], best[i]),
+                    &books,
+                    t * 1_000,
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(tick_at(&books, &ids, &sink, &mut budget, t).await, None);
+            if t == 100 {
+                assert_eq!(
+                    token.check.judged(),
+                    1,
+                    "the first judgement is the quiet close at 100"
+                );
+                assert_eq!(judge(top_of(&books, "y").await, Some(best_top(best[0]))), want_first);
+                assert!(token.check.is_busy(), "a mismatch is open");
+            }
+            assert!(!token.check.is_wrong(), "fresh at t = {t}");
+        }
+        let _ = woke(&notify).await; // drop the permit the batches left
+        assert_eq!(tick_at(&books, &ids, &sink, &mut budget, 1_100).await, None);
+        assert!(token.check.is_wrong(), "wrong at t = 1,100");
+        assert!(woke(&notify).await, "the market woke at the flip to wrong");
+        let sent: Vec<Message> = std::mem::take(&mut sink.lock().await.0);
+        let want: Vec<Message> = resync_frames("y", false).into_iter().map(Message::Text).collect();
+        assert_eq!(sent, want, "the resync went out at once");
+        let lines = take_logged();
+
+        let _ = woke(&notify).await;
+        let fresh = book_frame("y", &[("0.63", "100")], &[("0.65", "100")]);
+        handle_message(&fresh.to_string(), &books, &Mutex::new(HashSet::new()), 1_300_000)
+            .await
+            .unwrap();
+        assert!(!token.check.is_wrong(), "the fresh book cleared it");
+        assert!(woke(&notify).await, "the market woke at the flip back");
+        assert_eq!(top_of(&books, "y").await, (Some(0.63), Some(0.65)));
+        let fresh_lines = take_logged();
+        assert_eq!(
+            fresh_lines,
+            vec![
+                "[poly-ws] book check : Hüller / YES — fresh book 200 ms after it went stale; stale cleared"
+                    .to_string()
+            ]
+        );
+        [lines, fresh_lines].concat()
+    }
+
+    fn best_top(best: (&str, &str)) -> Top {
+        venue_top(&json!(best.0), &json!(best.1)).unwrap()
+    }
+
+    fn huller_snapshot(bid: &str) -> Value {
+        book_frame("y", &[(bid, "100")], &[("0.39", "25"), ("0.40", "6.86"), ("0.44", "13")])
+    }
+
+    #[tokio::test]
+    async fn bct10_huller_crossed() {
+        let bids = ["0.42", "0.43", "0.44", "0.45"];
+        let lines = run_batches(
+            huller_snapshot("0.30"),
+            bids.map(|b| (b, "79.16", "BUY")),
+            bids.map(|b| (b, "0.65")),
+            Verdict::Crossed,
+        )
+        .await;
+        for line in &lines {
+            println!("{line}");
+        }
+        assert_eq!(
+            lines[0],
+            format!(
+                "[poly-ws] book check : Hüller / YES — crossed (our bid 0.45 ≥ our ask 0.39) for 1000 ms: \
+                 ours bid 0.45 ask 0.39, venue bid 0.45 ask 0.65 (batch {}, hash hash900) → stale; resubscribing",
+                VENUE_T0 + 900
+            )
+        );
+        assert_eq!(
+            lines[1],
+            "[poly-ws#7] book check : Hüller / YES — resubscribe sent (2 frame(s))"
+        );
+        assert_eq!(lines.len(), 3, "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn bct11_a_ghost_that_does_not_cross() {
+        let lines = run_batches(
+            huller_snapshot("0.30"),
+            [
+                ("0.30", "100", "BUY"),
+                ("0.30", "117.16", "BUY"),
+                ("0.30", "84.86", "BUY"),
+                ("0.30", "100", "BUY"),
+            ],
+            [("0.30", "0.65"); 4],
+            Verdict::Ghost,
+        )
+        .await;
+        for line in &lines {
+            println!("{line}");
+        }
+        assert_eq!(
+            lines[0],
+            format!(
+                "[poly-ws] book check : Hüller / YES — ghost for 1000 ms: ours bid 0.3 ask 0.39, \
+                 venue bid 0.3 ask 0.65 (batch {}, hash hash900) → stale; resubscribing",
+                VENUE_T0 + 900
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn bct12_makai_lemon_missing() {
+        let lines = run_batches(
+            book_frame("y", &[("0.002", "500")], &[("0.07", "100"), ("0.08", "50")]),
+            [
+                ("0.001", "10", "BUY"),
+                ("0.001", "20", "BUY"),
+                ("0.001", "30", "BUY"),
+                ("0.001", "40", "BUY"),
+            ],
+            [("0.002", "0.021"); 4],
+            Verdict::Missing,
+        )
+        .await;
+        for line in &lines {
+            println!("{line}");
+        }
+        assert!(
+            lines[0].starts_with(
+                "[poly-ws] book check : Hüller / YES — missing level for 1000 ms: ours bid 0.002 ask 0.07, venue bid 0.002 ask 0.021"
+            ),
+            "{}",
+            lines[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn bct13_afd_the_venues_lag_heals() {
+        let books = live_books([("y", "AfD / YES")]);
+        let ids = ids(&["y"]);
+        let token = books.unit("y").unwrap();
+        apply_book_snapshot(
+            &book_frame("y", &[("0.65", "10"), ("0.64", "50")], &[("0.78", "20")]),
+            &books,
+            0,
+        )
+        .await
+        .unwrap();
+        take_logged();
+        // The batch deletes our 0.65 bid, and its own best_bid still names it.
+        apply_price_change(
+            &one_entry_batch("y", 0, ("0.65", "0", "BUY"), ("0.65", "0.78")),
+            &books,
+            0,
+        )
+        .await
+        .unwrap();
+        // 1 ms later, a batch that agrees. Its arrival closes the first: a mismatch opens.
+        apply_price_change(
+            &one_entry_batch("y", 1, ("0.80", "5", "SELL"), ("0.64", "0.78")),
+            &books,
+            1_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(token.check.judged(), 1);
+        let sink = Mutex::new(VecSink::default());
+        let mut budget = SocketBudget::default();
+        for t in (100..=2_000).step_by(100) {
+            assert_eq!(tick_at(&books, &ids, &sink, &mut budget, t).await, None);
+            assert!(!token.check.is_wrong(), "t = {t}");
+        }
+        let lines = take_logged();
+        for line in &lines {
+            println!("{line}");
+        }
+        assert_eq!(
+            lines,
+            vec![
+                // Opened at t = 1 (the second batch's arrival); healed at t = 200, the first tick
+                // 100 ms after the second batch.
+                "[poly-ws] book check : AfD / YES — missing level healed after 199 ms: ours bid 0.64 ask 0.78, venue bid 0.65 ask 0.78"
+                    .to_string()
+            ]
+        );
+        assert!(sink.lock().await.0.is_empty(), "no resync");
+        assert!(!token.check.is_busy());
+    }
+
+    /// The fixture's three tokens (`handoff/poly_book_check/probe/result.md`, "Fixture trim").
+    const MINUTE_TOKENS: [(&str, &str); 3] = [
+        (
+            "13128239929424373127675288581468904583670113395670868667593114892429062659323",
+            "Possible Love / YES",
+        ),
+        (
+            "14360254832569189444913113124516468193692755101691053533467570559741104185792",
+            "Possible Love / NO",
+        ),
+        (
+            "35620085221980666597937203091181120415912377687516199173175361920233376093694",
+            "Tom Cruise / YES",
+        ),
+    ];
+
+    fn minute_frames() -> Vec<(u64, String)> {
+        include_str!("fixtures/book_check_minute.jsonl")
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                let v: Value = serde_json::from_str(l).unwrap();
+                (v["recv_ms"].as_u64().unwrap(), v["text"].as_str().unwrap().to_string())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn bct14_a_busy_minute_stays_quiet() {
+        let frames = minute_frames();
+        let books = live_books(MINUTE_TOKENS);
+        let ids: Vec<String> = MINUTE_TOKENS.iter().map(|(id, _)| id.to_string()).collect();
+        let pending = Mutex::new(HashSet::new());
+        let sink = Mutex::new(VecSink::default());
+        let mut budget = SocketBudget::default();
+        let batches_before = counts().batches;
+        take_logged();
+
+        let assert_quiet = |when: u64| {
+            for id in &ids {
+                assert!(!books.unit(id).unwrap().check.is_wrong(), "{id} wrong at {when}");
+            }
+        };
+        let mut next_tick = frames[0].0;
+        for (recv_ms, text) in &frames {
+            while next_tick <= *recv_ms {
+                assert_eq!(tick_at(&books, &ids, &sink, &mut budget, next_tick).await, None);
+                assert_quiet(next_tick);
+                next_tick += CHECK_TICK_MS;
+            }
+            handle_message(text, &books, &pending, recv_ms * 1_000).await.unwrap();
+            assert_quiet(*recv_ms);
+        }
+        for _ in 0..3 {
+            assert_eq!(tick_at(&books, &ids, &sink, &mut budget, next_tick).await, None);
+            assert_quiet(next_tick);
+            next_tick += CHECK_TICK_MS;
+        }
+        let judged: u64 = ids.iter().map(|id| books.unit(id).unwrap().check.judged()).sum();
+        assert!(judged > 0, "batches were judged");
+        assert!(counts().batches >= batches_before + judged);
+        assert!(sink.lock().await.0.is_empty(), "no resync");
+        let lines = take_logged();
+
+        // Reported, not asserted: per-entry compares (each entry against our book right after
+        // it), the compare BC§1 says must not be made.
+        let books2 = live_books(MINUTE_TOKENS);
+        let (mut entries, mut disagree) = (0, 0);
+        for (recv_ms, text) in &frames {
+            let v: Value = serde_json::from_str(text).unwrap();
+            let events = match v {
+                Value::Array(items) => items,
+                one => vec![one],
+            };
+            for event in events {
+                match event["event_type"].as_str() {
+                    Some("book") => {
+                        apply_book_snapshot(&event, &books2, recv_ms * 1_000).await.unwrap();
+                    }
+                    Some("price_change") => {
+                        for entry in event["price_changes"].as_array().unwrap() {
+                            let Some(id) = entry["asset_id"].as_str() else { continue };
+                            if books2.unit(id).is_none() {
+                                continue;
+                            }
+                            let one = json!({
+                                "event_type": "price_change",
+                                "timestamp": event["timestamp"],
+                                "price_changes": [entry],
+                            });
+                            apply_price_change(&one, &books2, recv_ms * 1_000).await.unwrap();
+                            entries += 1;
+                            let theirs = venue_top(&entry["best_bid"], &entry["best_ask"]);
+                            if judge(top_of(&books2, id).await, theirs) != Verdict::Agree {
+                                disagree += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        println!(
+            "BCT-14: {} frames, {judged} batches judged, 0 wrong; {} line(s) logged: {lines:?}; \
+             per-entry compares: {disagree} of {entries} entries would have disagreed",
+            frames.len(),
+            lines.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn bct15_a_bad_entry_is_skipped_and_counted() {
+        let books = live_books([("a", "Market / YES")]);
+        take_logged();
+        let before = counts().bad_entry;
+        for (price, size, side) in
+            [("0.40", "abc", "BUY"), ("0.40", "5", "HOLD"), ("1.5", "5", "BUY")]
+        {
+            apply_price_change(
+                &json!({
+                    "event_type": "price_change",
+                    "timestamp": "1796000000000",
+                    "price_changes": [{
+                        "asset_id": "a", "price": price, "size": size, "side": side,
+                        "best_bid": "0.40", "best_ask": "0.60",
+                    }],
+                }),
+                &books,
+                0,
+            )
+            .await
+            .unwrap();
+        }
+        let a = books.unit("a").unwrap();
+        let levels =
+            |v: &Vec<OrderBookLevel>| v.iter().map(|l| (l.price, l.size)).collect::<Vec<_>>();
+        assert_eq!(levels(&*a.bids.lock().await), vec![(0.40, 100.0)], "the level stays");
+        assert_eq!(levels(&*a.asks.lock().await), vec![(0.60, 100.0)], "HOLD wrote no ask");
+        assert_eq!(a.stamp.get(), FeedStamp::default(), "nothing stamped");
+        assert_eq!(a.check.open_ts(), None, "nothing noted");
+        let after = counts().bad_entry;
+        println!("BCT-15: bad_entry {before} -> {after}");
+        assert!(after >= before + 3);
+        let lines = take_logged();
+        println!("BCT-15 lines: {lines:?}");
+        assert_eq!(lines.len(), 1, "one line a minute: {lines:?}");
+        assert!(lines[0].starts_with(
+            "[poly-ws] book check : skipped a price_change entry (size not a number ≥ 0) for Market / YES: {"
+        ));
+
+        let pending = Mutex::new(HashSet::new());
+        let before = counts().non_json;
+        handle_message("not json", &books, &pending, 0).await.unwrap();
+        let after = counts().non_json;
+        println!("BCT-15: non_json {before} -> {after}");
+        assert!(after > before);
+        handle_message("PONG", &books, &pending, 0).await.unwrap();
+        assert_eq!(counts().non_json, after, "PONG is not counted");
+    }
+
+    #[tokio::test]
+    async fn bct16_an_older_entry_is_applied_and_not_judged() {
+        let books = live_books([("a", "Market / YES")]);
+        let a = books.unit("a").unwrap();
+        apply_price_change(
+            &one_entry_batch("a", 2_000, ("0.41", "5", "BUY"), ("0.41", "0.60")),
+            &books,
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(a.check.open_ts(), Some(VENUE_T0 + 2_000));
+        let before = counts().out_of_order;
+        apply_price_change(
+            &one_entry_batch("a", 1_000, ("0.39", "7", "BUY"), ("0.41", "0.60")),
+            &books,
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(a.bids.lock().await.iter().any(|l| l.price == 0.39 && l.size == 7.0), "applied");
+        assert_eq!(a.check.open_ts(), Some(VENUE_T0 + 2_000), "the open batch is not closed");
+        assert_eq!(a.check.judged(), 0);
+        assert!(counts().out_of_order > before);
+    }
+
+    /// BC-T1 at the handler: a snapshot, then `frames` (each received at its `t` ms), then ticks
+    /// every 100 ms to t = 500. Returns the lines logged and the batches judged.
+    async fn judge_frames(frames: Vec<(u64, Value)>) -> (Vec<String>, u64) {
+        let books = live_books([("a", "Market / YES")]);
+        let ids = ids(&["a"]);
+        let pending = Mutex::new(HashSet::new());
+        let snapshot = book_frame("a", &[("0.40", "10")], &[("0.60", "10")]);
+        handle_message(&snapshot.to_string(), &books, &pending, 0).await.unwrap();
+        take_logged();
+        for (t, frame) in frames {
+            handle_message(&frame.to_string(), &books, &pending, t * 1_000).await.unwrap();
+        }
+        let sink = Mutex::new(VecSink::default());
+        let mut budget = SocketBudget::default();
+        for t in (100..=500).step_by(100) {
+            assert_eq!(tick_at(&books, &ids, &sink, &mut budget, t).await, None);
+        }
+        assert!(sink.lock().await.0.is_empty(), "no resync");
+        (take_logged(), books.unit("a").unwrap().check.judged())
+    }
+
+    #[tokio::test]
+    async fn bct_t1_a_new_batch_closes_the_old_one_before_it_is_applied() {
+        // Batch A at t = 0 moves our bid to 0.41, and says so. Batch B at t = 1 moves it to 0.42.
+        // A must be judged on the book as A left it, (0.41, 0.60), before B's entry is applied.
+        let (lines, judged) = judge_frames(vec![
+            (0, one_entry_batch("a", 0, ("0.41", "5", "BUY"), ("0.41", "0.60"))),
+            (1, one_entry_batch("a", 1, ("0.42", "5", "BUY"), ("0.42", "0.60"))),
+        ])
+        .await;
+        assert_eq!(lines, Vec::<String>::new(), "both batches agree");
+        assert_eq!(judged, 2);
+    }
+
+    #[tokio::test]
+    async fn bct_t1_a_batch_is_never_judged_in_the_middle() {
+        // One frame, one ts, two entries: the 0.40 bid goes, a 0.39 bid comes. After the first
+        // entry alone our book has no bid; only the whole batch matches its best_* (0.39, 0.60).
+        let entry = |price: &str, size: &str| {
+            json!({
+                "asset_id": "a", "price": price, "size": size, "side": "BUY",
+                "hash": "h", "best_bid": "0.39", "best_ask": "0.60",
+            })
+        };
+        let frame = json!({
+            "event_type": "price_change",
+            "timestamp": VENUE_T0.to_string(),
+            "price_changes": [entry("0.40", "0"), entry("0.39", "5")],
+        });
+        let (lines, judged) = judge_frames(vec![(0, frame)]).await;
+        assert_eq!(lines, Vec::<String>::new(), "the whole batch agrees");
+        assert_eq!(judged, 1, "judged once");
+    }
+
+    #[tokio::test]
+    async fn a_new_socket_restarts_the_time_out_of_a_resyncing_token() {
+        let books = live_books([("y", "Hüller / YES")]);
+        let ids = ids(&["y"]);
+        let token = books.unit("y").unwrap();
+        // A resync sent at t = 0 on the old socket; this socket connects 10 s later.
+        assert!(token.check.report("test", 0));
+        assert_eq!(token.check.tick((Some(0.40), Some(0.60)), 0).1, Some(Action::Resync));
+        token.check.resync_sent(0);
+        check_on_connect(&ids, &books, 10_000);
+
+        let sink = Mutex::new(VecSink::default());
+        let mut budget = SocketBudget::default();
+        assert_eq!(tick_at(&books, &ids, &sink, &mut budget, 10_100).await, None, "no time-out");
+        assert!(sink.lock().await.0.is_empty(), "no frame");
+        assert!(token.check.is_wrong(), "still stale until its book comes");
+        // The new socket's initial book clears it.
+        let fresh = book_frame("y", &[("0.63", "100")], &[("0.65", "100")]);
+        handle_message(&fresh.to_string(), &books, &Mutex::new(HashSet::new()), 10_050_000)
+            .await
+            .unwrap();
+        assert!(!token.check.is_wrong());
+    }
+
+    #[tokio::test]
+    async fn bct17_a_resync_keeps_the_routing() {
+        let books = live_books([("y", "Hüller / YES")]);
+        let ids = ids(&["y"]);
+        let token = books.unit("y").unwrap();
+        let sink = Mutex::new(VecSink::default());
+        let mut budget = SocketBudget::default();
+        assert!(report_book_wrong(&books, "y", "test"));
+        let now = now_ms();
+        assert_eq!(tick_at(&books, &ids, &sink, &mut budget, now).await, None);
+        let want: Vec<Message> = resync_frames("y", false).into_iter().map(Message::Text).collect();
+        assert_eq!(sink.lock().await.0, want, "the resync went out");
+        assert!(books.routed("y").is_some(), "BC-T3: still routed");
+        assert!(books.is_active("y"));
+        assert!(token.check.is_wrong());
+
+        let fresh = book_frame("y", &[("0.63", "100")], &[("0.65", "100")]);
+        handle_message(&fresh.to_string(), &books, &Mutex::new(HashSet::new()), now_us())
+            .await
+            .unwrap();
+        assert_eq!(top_of(&books, "y").await, (Some(0.63), Some(0.65)), "applied");
+        assert!(!token.check.is_wrong(), "and it cleared the mark");
+
+        // Past the socket's limit: the 11th wrong token reconnects the socket, and still nothing
+        // leaves the routing.
+        let names: Vec<(String, String)> =
+            (0..11).map(|i| (format!("t{i:02}"), format!("T{i:02} / YES"))).collect();
+        let books = Registry::from_map_active(
+            names.iter().map(|(id, label)| (id.clone(), book_with_levels(label))).collect(),
+        );
+        let ids: Vec<String> = names.iter().map(|(id, _)| id.clone()).collect();
+        for id in &ids {
+            assert!(report_book_wrong(&books, id, "test"));
+        }
+        take_logged();
+        let sink = Mutex::new(VecSink::default());
+        let mut budget = SocketBudget::default();
+        let reason = tick_at(&books, &ids, &sink, &mut budget, now).await;
+        assert_eq!(reason.as_deref(), Some("socket limit"));
+        assert_eq!(sink.lock().await.0.len(), 20, "10 resyncs of 2 frames");
+        for id in &ids {
+            assert!(books.routed(id).is_some(), "BC-T3: {id} still routed");
+            assert!(books.unit(id).unwrap().check.is_wrong());
+        }
+        let lines = take_logged();
+        let last = lines.last().unwrap();
+        println!("{last}");
+        assert!(
+            last.starts_with(
+                "[poly-ws#7] book check : reconnecting the socket for 11 token(s) (socket limit): T00 / YES; "
+            ),
+            "{last}"
+        );
+        assert!(!budget.allow_reconnect(now + 1), "noted");
+    }
+
+    #[tokio::test]
+    async fn bct18_report_book_wrong() {
+        let books = live_books([("a", "Market / YES")]);
+        let token = books.unit("a").unwrap();
+        let notify = token.change[0].clone();
+        take_logged();
+        assert!(report_book_wrong(&books, "a", "tenant 'x': a Buy at 0.39 found no match"));
+        assert!(token.check.is_wrong());
+        assert!(woke(&notify).await, "the market woke");
+        assert_eq!(
+            take_logged(),
+            vec![
+                "[poly-ws] book check : Market / YES — reported wrong (tenant 'x': a Buy at 0.39 found no match) → stale; resubscribing"
+                    .to_string()
+            ]
+        );
+        assert!(!report_book_wrong(&books, "a", "again"), "already wrong");
+        assert!(!woke(&notify).await, "nothing changed, nothing woken");
+        assert!(!report_book_wrong(&books, "zzz", "unknown"));
     }
 }

@@ -3,6 +3,8 @@ use tokio::sync::{Mutex, Notify};
 use venue_core::book::BookStamp;
 use venue_core::book::OrderBookLevel;
 
+use crate::book_check::BookCheck;
+
 /// Taker fee schedule from the Gamma market-level `feeSchedule`. Fee rates vary per market
 /// category (e.g. sports 3%, economics 5%), so this must be read per market, never hardcoded.
 /// Taker fee in USDC: `rate * price * (1 - price) * shares` (per docs.polymarket.com/trading/fees,
@@ -104,6 +106,9 @@ pub struct PolyTokenBook {
     /// Where this token's current book came from (LATENCY_TRACE_SPEC). Written by the WS handler
     /// with every update it applies; read by whoever publishes the book.
     pub stamp: Arc<BookStamp>,
+    /// This token's book check (POLY_BOOK_CHECK P-2). Written by the WS handler with every batch
+    /// and snapshot it applies, and by its socket's tick; read by whoever publishes the book.
+    pub check: Arc<BookCheck>,
 }
 
 impl PolyTokenBook {
