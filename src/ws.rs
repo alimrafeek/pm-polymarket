@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use futures_util::{Sink, SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,6 +54,11 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// sockets in a day were closed with `1008 "no ping received"`.
 const KEEPALIVE_EVERY: Duration = Duration::from_secs(10);
 
+/// WS_HEALTH D8: a socket that delivers no frame of any kind for this long — `PONG` included — is
+/// dead, and is ended. Three keepalives with no answer. The 90 s data clock stays for a socket
+/// that answers `PING` but sends no books.
+const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Consecutive snapshot deadlines a token may miss before it is dropped from its connection's
 /// subscription set. A token with no order book is never sent a `book` frame at all — Polymarket
 /// accepts the subscription and silently ignores it — so without this the token sits in `pending`
@@ -67,6 +72,10 @@ const MAX_SNAPSHOT_STRIKES: u32 = 5;
 
 /// How long a pruned token sits out before the rehab connection re-subscribes it.
 const REHAB_DELAY: Duration = Duration::from_secs(3600);
+
+/// WS_HEALTH D10: how long a token pruned from a chunk sits out before rehab first tries it. A token
+/// that then fails in rehab waits [`REHAB_DELAY`].
+const REHAB_FIRST_DELAY: Duration = Duration::from_secs(60);
 
 /// How often the rehab connection checks the pool while it has nothing subscribed.
 const REHAB_POLL: Duration = Duration::from_secs(60);
@@ -238,21 +247,31 @@ async fn apply_universe(
 ///
 /// A token that is still dark in rehab is pruned again with a fresh stamp, so a permanently dead
 /// market costs one short connection attempt per hour and never touches a healthy chunk again.
+///
+/// WS_HEALTH D10: a token pruned from a **chunk** goes to `quick` and sits out only
+/// [`REHAB_FIRST_DELAY`]; a token pruned from **rehab** goes to `parked` and sits out the delay
+/// `take_due` is given ([`REHAB_DELAY`]). A token is in at most one of the two maps. Both locks are
+/// always taken in the same order, `parked` then `quick`.
 struct RehabPool {
     /// `asset_id` → epoch-ms it was pruned at.
     parked: Mutex<HashMap<String, u64>>,
+    /// WS_HEALTH D10: `asset_id` → epoch-ms it was pruned from a chunk at.
+    quick: Mutex<HashMap<String, u64>>,
 }
 
 impl RehabPool {
     fn new() -> Self {
-        Self { parked: Mutex::new(HashMap::new()) }
+        Self { parked: Mutex::new(HashMap::new()), quick: Mutex::new(HashMap::new()) }
     }
 
     /// Park `asset_ids` as of `at_ms`. Re-parking a token already in the pool restamps it, which
-    /// is what restarts the sit-out for one that failed its rehab attempt.
+    /// is what restarts the sit-out for one that failed its rehab attempt. WS_HEALTH D10: a token
+    /// in `quick` moves here, to the long sit-out.
     async fn park_at(&self, asset_ids: &[String], at_ms: u64) {
         let mut guard = self.parked.lock().await;
+        let mut quick = self.quick.lock().await;
         for id in asset_ids {
+            quick.remove(id);
             guard.insert(id.clone(), at_ms);
         }
     }
@@ -261,7 +280,23 @@ impl RehabPool {
         self.park_at(asset_ids, now_ms()).await;
     }
 
+    /// WS_HEALTH D10: park `asset_ids`, just pruned from a chunk, as of `at_ms`, for the short
+    /// sit-out ([`REHAB_FIRST_DELAY`]). A token in `parked` moves here.
+    async fn park_first_at(&self, asset_ids: &[String], at_ms: u64) {
+        let mut parked = self.parked.lock().await;
+        let mut quick = self.quick.lock().await;
+        for id in asset_ids {
+            parked.remove(id);
+            quick.insert(id.clone(), at_ms);
+        }
+    }
+
+    async fn park_first(&self, asset_ids: &[String]) {
+        self.park_first_at(asset_ids, now_ms()).await;
+    }
+
     /// Remove and return up to `max` tokens whose sit-out has elapsed, longest-parked first.
+    /// WS_HEALTH D10: `parked` by `delay`, `quick` by [`REHAB_FIRST_DELAY`], merged.
     ///
     /// The cap keeps the rehab connection inside `CHUNK_SIZE` even if a large slice of the
     /// universe dies at once — the whole reason chunking exists is that a very large subscription
@@ -269,20 +304,35 @@ impl RehabPool {
     /// does not fit stays parked with its original stamp, so it is still overdue and comes out on
     /// the next tick rather than waiting another hour.
     async fn take_due(&self, delay: Duration, max: usize) -> Vec<String> {
-        let cutoff = now_ms().saturating_sub(delay.as_millis() as u64);
+        let now = now_ms();
+        let cutoff = now.saturating_sub(delay.as_millis() as u64);
+        let quick_cutoff = now.saturating_sub(REHAB_FIRST_DELAY.as_millis() as u64);
         let mut guard = self.parked.lock().await;
+        let mut quick = self.quick.lock().await;
 
-        let mut due: Vec<(u64, String)> = guard
+        // (parked_at, asset_id, from `quick`)
+        let mut due: Vec<(u64, String, bool)> = guard
             .iter()
             .filter(|(_, &at)| at <= cutoff)
-            .map(|(id, &at)| (at, id.clone()))
+            .map(|(id, &at)| (at, id.clone(), false))
+            .chain(
+                quick
+                    .iter()
+                    .filter(|(_, &at)| at <= quick_cutoff)
+                    .map(|(id, &at)| (at, id.clone(), true)),
+            )
             .collect();
         due.sort(); // (parked_at, asset_id) — oldest first, ties broken deterministically
         due.truncate(max);
 
-        let ids: Vec<String> = due.into_iter().map(|(_, id)| id).collect();
-        for id in &ids {
-            guard.remove(id);
+        let mut ids = Vec::with_capacity(due.len());
+        for (_, id, from_quick) in due {
+            if from_quick {
+                quick.remove(&id);
+            } else {
+                guard.remove(&id);
+            }
+            ids.push(id);
         }
         ids
     }
@@ -290,20 +340,32 @@ impl RehabPool {
     /// Forget parked tokens outright — the fleet no longer wants them (§4.1). Distinct from
     /// [`Self::take_due`]: nothing is handed to rehab, the sit-out simply stops existing, so a
     /// token unsubscribed while parked cannot resurface an hour later on a connection nobody asked
-    /// for it to be on.
+    /// for it to be on. WS_HEALTH D10: from both maps.
     async fn forget(&self, asset_ids: &[String]) {
         if asset_ids.is_empty() {
             return;
         }
         let mut guard = self.parked.lock().await;
+        let mut quick = self.quick.lock().await;
         for id in asset_ids {
             guard.remove(id);
+            quick.remove(id);
         }
     }
 
+    /// WS_HEALTH D10: the tokens in both maps.
     async fn len(&self) -> usize {
-        self.parked.lock().await.len()
+        let parked = self.parked.lock().await;
+        let quick = self.quick.lock().await;
+        parked.len() + quick.len()
     }
+}
+
+/// WS_HEALTH D9: after an error, how long to wait and the next wait. A healthy connection — every
+/// token sent its `book` — starts again from 1 s; otherwise the wait doubles to 30 s, as before.
+fn wait_after_error(backoff: Duration, healthy: bool) -> (Duration, Duration) {
+    let wait = if healthy { Duration::from_secs(1) } else { backoff };
+    (wait, (wait * 2).min(Duration::from_secs(30)))
 }
 
 /// One connection's forever reconnect loop with capped backoff, plus the strike accounting that
@@ -362,9 +424,8 @@ async fn run_one_connection(
                 announce(
                     &conn,
                     &format!(
-                        "re-subscribing {} token(s) after a {:?} sit-out: {}",
+                        "re-subscribing {} token(s) after their sit-out: {}",
                         due.len(),
-                        REHAB_DELAY,
                         describe_assets(&due, &books, usize::MAX)
                     ),
                 );
@@ -399,7 +460,10 @@ async fn run_one_connection(
         // strikes and before the wait.
         darken(&live, &books);
 
-        if let Some(missing) = verdict.into_inner() {
+        let verdict = verdict.into_inner();
+        // WS_HEALTH D9: healthy = the 12 s deadline passed with every token's `book` in.
+        let healthy = verdict.as_ref().is_some_and(HashSet::is_empty);
+        if let Some(missing) = verdict {
             // Stop quoting anything the venue declined to confirm, now rather than at the fifth
             // strike. Blanking an already-empty book is a no-op, so this costs nothing on a token
             // that never had levels; it exists for the one that was healthy for hours and then
@@ -410,7 +474,8 @@ async fn run_one_connection(
             if intake {
                 report_recoveries(&conn, &live, &missing, &mut recovered, &books);
             }
-            let pruned = apply_strikes(&mut strikes, &live, &missing, MAX_SNAPSHOT_STRIKES);
+            let limit = strike_limit(missing.len(), live.len());
+            let pruned = apply_strikes(&mut strikes, &live, &missing, limit);
             if !pruned.is_empty() {
                 let dropped: HashSet<&String> = pruned.iter().collect();
                 live.retain(|id| !dropped.contains(id));
@@ -419,15 +484,25 @@ async fn run_one_connection(
                 // whatever levels it holds would otherwise stay quotable forever.
                 blank_books(&pruned, &books).await;
                 pruned_here.extend(pruned.iter().cloned());
-                pool.park(&pruned).await;
+                // WS_HEALTH D10: from a chunk, rehab first tries it after REHAB_FIRST_DELAY; a
+                // token that fails in rehab sits out the full REHAB_DELAY again.
+                let sit_out = if intake {
+                    pool.park(&pruned).await;
+                    REHAB_DELAY
+                } else {
+                    pool.park_first(&pruned).await;
+                    REHAB_FIRST_DELAY
+                };
                 announce(
                     &conn,
                     &format!(
-                        "pruned {} token(s) after {MAX_SNAPSHOT_STRIKES} consecutive missed snapshots; \
-                         books blanked, {} still subscribed here, rehab pool now holds {}: {}",
+                        "pruned {} token(s) after {limit} consecutive missed snapshot(s); \
+                         books blanked, {} still subscribed here, rehab pool now holds {}, \
+                         next try in {:?}: {}",
                         pruned.len(),
                         live.len(),
                         pool.len().await,
+                        sit_out,
                         describe_assets(&pruned, &books, usize::MAX)
                     ),
                 );
@@ -440,9 +515,10 @@ async fn run_one_connection(
                 backoff = Duration::from_secs(1);
             }
             Err(e) => {
-                eprintln!("[{}] : [poly-ws#{conn}] {e}; reconnecting in {backoff:?}", get_timestamp_ist());
-                time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(30));
+                let (wait, next) = wait_after_error(backoff, healthy);
+                eprintln!("[{}] : [poly-ws#{conn}] {e}; reconnecting in {wait:?}", get_timestamp_ist());
+                time::sleep(wait).await;
+                backoff = next;
                 continue;
             }
         }
@@ -537,6 +613,16 @@ fn apply_strikes(
     }
     pruned.sort();
     pruned
+}
+
+/// WS_HEALTH D10: the strikes a silent token may take on this socket. A partial miss proves the
+/// socket works, so the silent ones go at once; a miss of everything is the socket's fault.
+fn strike_limit(missing: usize, live: usize) -> u32 {
+    if missing > 0 && missing < live {
+        1
+    } else {
+        MAX_SNAPSHOT_STRIKES
+    }
 }
 
 /// Blank the books of tokens leaving the subscription set, so nothing quotes levels the feed has
@@ -696,7 +782,10 @@ async fn connect_and_run(
     let (ws_stream, _resp) = connect_async(req).await?;
     println!("[{}] : [poly-ws#{conn}] connected; subscribing to {} tokens", get_timestamp_ist(), asset_ids.len());
 
-    let (write, mut read) = ws_stream.split();
+    let (write, read) = ws_stream.split();
+    // WS_HEALTH D8: the frame clock, stamped by every frame of any kind.
+    let last_frame_at = Arc::new(AtomicU64::new(now_ms()));
+    let mut read = frame_clocked(read, Arc::clone(&last_frame_at));
     let write = Arc::new(Mutex::new(write));
 
     let subscribe_msg = subscribe_frame(asset_ids, RESOLVED_SINK.get().is_some());
@@ -732,6 +821,10 @@ async fn connect_and_run(
         () = idle_watch(&last_data_at, IDLE_TIMEOUT) => Err(anyhow!(
             "watchdog: no market data for {:?}",
             IDLE_TIMEOUT
+        )),
+        () = idle_watch(&last_frame_at, FRAME_TIMEOUT) => Err(anyhow!(
+            "watchdog: no frame of any kind for {:?} (PONG included)",
+            FRAME_TIMEOUT
         )),
         // POLY_WS_PING D3: a PING that cannot be sent means the socket is gone. Reconnect now
         // rather than read on with no keepalive.
@@ -1010,6 +1103,15 @@ where
             return e.to_string();
         }
     }
+}
+
+/// WS_HEALTH D8: `read`, with every item — any frame, `PONG` included, or an error — stamping
+/// `clock` before `read_loop` sees it.
+fn frame_clocked<S>(read: S, clock: Arc<AtomicU64>) -> impl Stream<Item = S::Item> + Unpin
+where
+    S: Stream + Unpin,
+{
+    read.inspect(move |_| clock.store(now_ms(), Ordering::Relaxed))
 }
 
 /// Resolve once no data frame has arrived for `timeout`, polling the `last_data_at` clock that
@@ -2983,5 +3085,105 @@ mod tests {
 
         assert_eq!(flags(&a), [true, true], "not routed: the frame is dropped, still dark");
         assert_eq!(quote(&a).await, (vec![(0.40, 100.0)], vec![(0.60, 100.0)]), "levels untouched");
+    }
+
+    #[test]
+    fn wht31_a_healthy_connection_waits_1_s_and_an_unhealthy_one_doubles_to_30_s() {
+        let s = Duration::from_secs;
+        assert_eq!(wait_after_error(s(1), false), (s(1), s(2)));
+        assert_eq!(wait_after_error(s(8), false), (s(8), s(16)));
+        assert_eq!(wait_after_error(s(30), false), (s(30), s(30)));
+        assert_eq!(wait_after_error(s(16), true), (s(1), s(2)));
+    }
+
+    #[test]
+    fn wht32_a_partial_miss_strikes_out_at_once_and_a_whole_miss_keeps_five() {
+        assert_eq!(strike_limit(1, 95), 1);
+        assert_eq!(strike_limit(94, 95), 1);
+        assert_eq!(strike_limit(95, 95), 5);
+        assert_eq!(strike_limit(0, 95), 5);
+    }
+
+    #[tokio::test]
+    async fn wht33_a_chunk_prune_sits_out_60_s_and_a_rehab_prune_1_h_in_one_pool() {
+        let first_ms = REHAB_FIRST_DELAY.as_millis() as u64;
+        let rehab_ms = REHAB_DELAY.as_millis() as u64;
+
+        // A chunk prune is not due before 60 s, and is due after, under rehab's own call.
+        let pool = RehabPool::new();
+        pool.park_first_at(&ids(&["q"]), now_ms() - first_ms + 5_000).await;
+        assert!(pool.take_due(REHAB_DELAY, CHUNK_SIZE).await.is_empty(), "55 s: not yet");
+        assert_eq!(pool.len().await, 1);
+        pool.park_first_at(&ids(&["q"]), now_ms() - first_ms - 1).await;
+        assert_eq!(pool.take_due(REHAB_DELAY, CHUNK_SIZE).await, ids(&["q"]), "past 60 s: due");
+        assert_eq!(pool.len().await, 0, "taken out of the quick map");
+
+        // `park` after `park_first` moves the token to the 1 h map.
+        let pool = RehabPool::new();
+        pool.park_first_at(&ids(&["x"]), now_ms() - first_ms - 1).await;
+        pool.park_at(&ids(&["x"]), now_ms() - first_ms - 1).await;
+        assert_eq!(pool.len().await, 1, "moved, not copied");
+        assert!(
+            pool.take_due(REHAB_DELAY, CHUNK_SIZE).await.is_empty(),
+            "61 s old in the 1 h map: not due"
+        );
+        pool.park_at(&ids(&["x"]), now_ms() - rehab_ms - 1).await;
+        assert_eq!(pool.take_due(REHAB_DELAY, CHUNK_SIZE).await, ids(&["x"]));
+        // And back: `park_first` after `park` moves it to the quick map.
+        pool.park_at(&ids(&["y"]), now_ms()).await;
+        pool.park_first_at(&ids(&["y"]), now_ms() - first_ms - 1).await;
+        assert_eq!(pool.len().await, 1);
+        assert_eq!(pool.take_due(REHAB_DELAY, CHUNK_SIZE).await, ids(&["y"]));
+
+        // `forget` and `len` cover both maps.
+        let pool = RehabPool::new();
+        pool.park_first(&ids(&["q1", "q2"])).await;
+        pool.park(&ids(&["p1", "p2"])).await;
+        assert_eq!(pool.len().await, 4);
+        pool.forget(&ids(&["q1", "p1"])).await;
+        assert_eq!(pool.len().await, 2);
+        pool.forget(&ids(&["q2", "p2"])).await;
+        assert_eq!(pool.len().await, 0);
+
+        // Oldest stamp first across both maps, ties by id, and the cap holds across them.
+        let pool = RehabPool::new();
+        let old = now_ms() - rehab_ms - 10_000;
+        pool.park_at(&ids(&["p-late"]), old + 30).await;
+        pool.park_first_at(&ids(&["q-early"]), old).await;
+        pool.park_at(&ids(&["p-mid"]), old + 10).await;
+        pool.park_first_at(&ids(&["q-tie"]), old + 10).await;
+        pool.park_first_at(&ids(&["q-late"]), old + 40).await;
+        assert_eq!(pool.take_due(REHAB_DELAY, 3).await, ids(&["q-early", "p-mid", "q-tie"]));
+        assert_eq!(pool.len().await, 2, "the capped-out tokens stay parked");
+        assert_eq!(pool.take_due(REHAB_DELAY, 3).await, ids(&["p-late", "q-late"]));
+        assert_eq!(pool.len().await, 0);
+    }
+
+    #[tokio::test]
+    async fn wht30_a_pong_stamps_the_frame_clock_and_never_last_data_at() {
+        let books = live_books([]);
+        let pending = Mutex::new(HashSet::new());
+        let last_data_at = AtomicU64::new(0);
+        let clock = Arc::new(AtomicU64::new(0));
+        let mut read = frame_clocked(
+            futures_util::stream::iter(vec![Ok::<_, tungstenite::Error>(Message::Text(
+                "PONG".to_string(),
+            ))]),
+            Arc::clone(&clock),
+        );
+        let r = read_loop(&mut read, &books, &pending, &last_data_at, "t").await;
+        assert!(r.is_ok(), "{r:?}");
+        let frame = clock.load(Ordering::Relaxed);
+        let data = last_data_at.load(Ordering::Relaxed);
+        println!("WHT-30: frame clock = {frame}, last_data_at = {data}");
+        assert!(frame > 0, "a PONG is a frame: it stamps the frame clock");
+        assert_eq!(data, 0, "a PONG is not market data");
+    }
+
+    #[test]
+    fn wht34_the_frame_clock_is_30_s_three_keepalives_and_inside_the_data_clock() {
+        assert_eq!(FRAME_TIMEOUT, Duration::from_secs(30));
+        assert!(FRAME_TIMEOUT >= 3 * KEEPALIVE_EVERY);
+        assert!(FRAME_TIMEOUT < IDLE_TIMEOUT);
     }
 }
