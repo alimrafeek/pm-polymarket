@@ -41,11 +41,18 @@ const CHUNK_SIZE: usize = 100;
 /// the deadline the connection is treated as frozen and force-reconnected.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(12);
 
-/// If a live connection delivers no data frame at all for this long, force a reconnect. WS
-/// ping/pong keeps working during an app-level freeze, so pongs are deliberately excluded from
-/// this clock (see `read_loop`). Generous to avoid needless reconnects in genuinely quiet
-/// markets; a false positive only costs a re-snapshot, which is harmless.
+/// If a live connection delivers no data frame at all for this long, force a reconnect. The
+/// keepalive keeps working during an app-level freeze, so its answers (WS pongs and the text
+/// `PONG`) are deliberately excluded from this clock (see `read_loop`). Generous to avoid needless
+/// reconnects in genuinely quiet markets; a false positive only costs a re-snapshot, which is
+/// harmless.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// How often a market socket sends Polymarket's keepalive, the text frame `PING` (POLY_WS_PING D1).
+/// Polymarket's docs: "Send the text frame PING every 10 seconds; the server replies with PONG."
+/// The WebSocket protocol ping this replaced was accepted most of the time, but on 8 Dec 2026 ten
+/// sockets in a day were closed with `1008 "no ping received"`.
+const KEEPALIVE_EVERY: Duration = Duration::from_secs(10);
 
 /// Consecutive snapshot deadlines a token may miss before it is dropped from its connection's
 /// subscription set. A token with no order book is never sent a `book` frame at all — Polymarket
@@ -684,23 +691,9 @@ async fn connect_and_run(
         Arc::new(Mutex::new(asset_ids.iter().cloned().collect()));
     let last_data_at = Arc::new(AtomicU64::new(now_ms()));
 
-    // Keepalive: WS ping every 30s. Aborted when this connection ends.
-    let ping_write = Arc::clone(&write);
-    let ping_task = tokio::spawn(async move {
-        let mut interval = time::interval(Duration::from_secs(30));
-        loop {
-            interval.tick().await;
-            if ping_write
-                .lock()
-                .await
-                .send(Message::Ping(vec![]))
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
+    // POLY_WS_PING D1: Polymarket's keepalive is the text frame PING every 10 s, not a WS ping.
+    // Aborted when this connection ends; if a send fails it ends the connection (D3).
+    let mut keepalive = tokio::spawn(keepalive_loop(Arc::clone(&write), KEEPALIVE_EVERY));
 
     // Run the read loop against two watchdogs. If either watchdog wins, the connection is
     // considered frozen and we return an error so `run_one_connection` reconnects + re-subscribes
@@ -722,6 +715,12 @@ async fn connect_and_run(
             "watchdog: no market data for {:?}",
             IDLE_TIMEOUT
         )),
+        // POLY_WS_PING D3: a PING that cannot be sent means the socket is gone. Reconnect now
+        // rather than read on with no keepalive.
+        sent = &mut keepalive => Err(anyhow!(
+            "keepalive: PING send failed: {}",
+            sent.unwrap_or_else(|e| format!("the keepalive task ended: {e}"))
+        )),
         // §4.3: the chunk's membership moved. Reconnect with the new set rather than trying to
         // amend a live subscription — `Ok` so the caller treats it as a clean close and does not
         // back off, since nothing failed.
@@ -737,7 +736,7 @@ async fn connect_and_run(
         _reason = check_watch(conn, asset_ids, books, &*write, budget) => Ok(()),
     };
 
-    ping_task.abort();
+    keepalive.abort();
     result
 }
 
@@ -976,9 +975,28 @@ fn describe_assets(asset_ids: &[String], books: &PolyBooks, limit: usize) -> Str
     out
 }
 
+/// Polymarket's keepalive (POLY_WS_PING D1): the text frame `PING`, first at once and then every
+/// `every`, on the connection's shared write half. Returns only when a send fails, with the error's
+/// text, so that `connect_and_run` ends the connection (D3). Never logged (D5).
+async fn keepalive_loop<K>(write: Arc<Mutex<K>>, every: Duration) -> String
+where
+    K: Sink<Message> + Unpin,
+    K::Error: std::fmt::Display,
+{
+    let mut tick = time::interval(every);
+    // A send held up behind the write lock must not be followed by a burst of PINGs.
+    tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await; // the first tick is immediate: the first PING follows the subscribe
+        if let Err(e) = write.lock().await.send(Message::Text("PING".to_string())).await {
+            return e.to_string();
+        }
+    }
+}
+
 /// Resolve once no data frame has arrived for `timeout`, polling the `last_data_at` clock that
-/// the read loop stamps on every data frame. WS pongs are excluded from that clock, so an
-/// app-level freeze that still answers pings is still detected.
+/// the read loop stamps on every data frame. WS pongs and the text `PONG` are excluded from that
+/// clock, so an app-level freeze that still answers pings is still detected.
 async fn idle_watch(last_data_at: &AtomicU64, timeout: Duration) {
     let timeout_ms = timeout.as_millis() as u64;
     let mut tick = time::interval(Duration::from_secs(5));
@@ -1005,6 +1023,12 @@ where
         let msg = msg?;
         match msg {
             Message::Text(t) => {
+                // POLY_WS_PING D2: the answer to our PING is not market data. Stamping it would
+                // keep the idle watchdog from ever firing on a socket that answers PING but sends
+                // no books.
+                if t == "PONG" {
+                    continue;
+                }
                 let recv_us = now_us();
                 last_data_at.store(now_ms(), Ordering::Relaxed);
                 if ws_debug() {
@@ -2681,5 +2705,139 @@ mod tests {
         assert!(!report_book_wrong(&books, "a", "again"), "already wrong");
         assert!(!woke(&notify).await, "nothing changed, nothing woken");
         assert!(!report_book_wrong(&books, "zzz", "unknown"));
+    }
+
+    /// POLY_WS_PING PPT-4: a sink whose every send fails, as a socket that is gone.
+    struct ClosedSink;
+
+    impl Sink<Message> for ClosedSink {
+        type Error = String;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), String>> {
+            std::task::Poll::Ready(Err("closed".to_string()))
+        }
+
+        fn start_send(
+            self: std::pin::Pin<&mut Self>,
+            _item: Message,
+        ) -> std::result::Result<(), String> {
+            Err("closed".to_string())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), String>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), String>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn ppt1_a_pong_does_not_stamp_last_data_at() {
+        let books = live_books([]);
+        let pending = Mutex::new(HashSet::new());
+        let last_data_at = AtomicU64::new(0);
+        let mut read = futures_util::stream::iter(vec![Ok::<_, tungstenite::Error>(
+            Message::Text("PONG".to_string()),
+        )]);
+        let r = read_loop(&mut read, &books, &pending, &last_data_at, "t").await;
+        assert!(r.is_ok(), "{r:?}");
+        let stamp = last_data_at.load(Ordering::Relaxed);
+        println!("PPT-1: last_data_at after a PONG = {stamp}");
+        assert_eq!(stamp, 0, "a PONG is not market data");
+    }
+
+    #[tokio::test]
+    async fn ppt2_any_other_text_stamps_last_data_at_and_a_later_pong_does_not_move_it() {
+        let books = live_books([]);
+        let pending = Mutex::new(HashSet::new());
+        // A fake read half holding one text frame.
+        let one = |s: &str| {
+            futures_util::stream::iter(vec![Ok::<_, tungstenite::Error>(Message::Text(
+                s.to_string(),
+            ))])
+        };
+
+        let last_data_at = AtomicU64::new(0);
+        let mut read = one("[]");
+        read_loop(&mut read, &books, &pending, &last_data_at, "t").await.unwrap();
+        let stamp = last_data_at.load(Ordering::Relaxed);
+        println!("PPT-2: last_data_at after [] = {stamp}");
+        assert!(stamp > 0, "a data frame stamps the clock");
+
+        // `[]` then `PONG`, with the stamp read between the two.
+        let last_data_at = AtomicU64::new(0);
+        let mut read = one("[]");
+        read_loop(&mut read, &books, &pending, &last_data_at, "t").await.unwrap();
+        let after_data = last_data_at.load(Ordering::Relaxed);
+        assert!(after_data > 0, "a data frame stamps the clock");
+        time::sleep(Duration::from_millis(5)).await; // a stamp now would differ by the ms
+        let mut read = one("PONG");
+        read_loop(&mut read, &books, &pending, &last_data_at, "t").await.unwrap();
+        let after_pong = last_data_at.load(Ordering::Relaxed);
+        println!("PPT-2: after [] = {after_data}, after PONG = {after_pong}");
+        assert_eq!(after_pong, after_data, "the PONG did not move the stamp");
+    }
+
+    #[tokio::test]
+    async fn ppt3_the_keepalive_sends_the_text_ping_at_once_and_then_every_period() {
+        let ping = Message::Text("PING".to_string());
+
+        // The fake write half is BCT-17's `VecSink`: in this crate a bare `Vec<Message>` is not a
+        // `Sink` (futures-sink's `alloc` impl is not enabled), and no feature is added for it.
+        let sent = Arc::new(Mutex::new(VecSink::default()));
+        let r = time::timeout(
+            Duration::from_millis(5),
+            keepalive_loop(Arc::clone(&sent), Duration::from_millis(20)),
+        )
+        .await;
+        assert!(r.is_err(), "the timeout fires: the loop never ends on its own");
+        let frames = sent.lock().await.0.clone();
+        println!("PPT-3: after 5 ms: {frames:?}");
+        assert_eq!(frames, vec![ping.clone()], "one PING, at once");
+
+        let sent = Arc::new(Mutex::new(VecSink::default()));
+        let r = time::timeout(
+            Duration::from_millis(75),
+            keepalive_loop(Arc::clone(&sent), Duration::from_millis(20)),
+        )
+        .await;
+        assert!(r.is_err(), "the timeout fires: the loop never ends on its own");
+        let frames = sent.lock().await.0.clone();
+        println!("PPT-3: after 75 ms: {} frame(s)", frames.len());
+        assert!((3..=5).contains(&frames.len()), "3 to 5 frames: {frames:?}");
+        assert!(frames.iter().all(|f| *f == ping), "every frame is the text PING: {frames:?}");
+        assert!(
+            !frames.iter().any(|f| matches!(f, Message::Ping(_))),
+            "no protocol ping: {frames:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ppt4_a_failed_ping_send_ends_the_keepalive_with_the_error() {
+        let r = time::timeout(
+            Duration::from_secs(1),
+            keepalive_loop(Arc::new(Mutex::new(ClosedSink)), Duration::from_millis(20)),
+        )
+        .await;
+        println!("PPT-4: {r:?}");
+        assert_eq!(r.expect("it returns before the timeout"), "closed");
+    }
+
+    #[test]
+    fn ppt5_the_keepalive_runs_every_10_s_well_inside_the_idle_timeout() {
+        assert_eq!(KEEPALIVE_EVERY, Duration::from_secs(10));
+        assert_eq!(IDLE_TIMEOUT, Duration::from_secs(90));
+        assert!(IDLE_TIMEOUT > 5 * KEEPALIVE_EVERY);
     }
 }
