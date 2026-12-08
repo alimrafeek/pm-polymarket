@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{Mutex, Notify};
 use venue_core::book::BookStamp;
@@ -109,6 +110,10 @@ pub struct PolyTokenBook {
     /// This token's book check (POLY_BOOK_CHECK P-2). Written by the WS handler with every batch
     /// and snapshot it applies, and by its socket's tick; read by whoever publishes the book.
     pub check: Arc<BookCheck>,
+    /// WS_HEALTH D1: this token's feed-dark flags, one per market slot it fills (two for a team
+    /// market's twin), the same `Arc`s as each market's `SlotClocks::dark`. Set when the socket
+    /// carrying the token ends; cleared by the token's next `book` snapshot.
+    pub dark: Vec<Arc<AtomicBool>>,
 }
 
 impl PolyTokenBook {
@@ -117,5 +122,15 @@ impl PolyTokenBook {
         for n in &self.change {
             n.notify_one();
         }
+    }
+
+    /// WS_HEALTH D1: turn every slot this token fills dark (`true`) or lit (`false`). Returns
+    /// whether any flag changed. A clear is a Release that follows the book's write (WH-T2).
+    pub fn set_dark(&self, dark: bool) -> bool {
+        let mut changed = false;
+        for flag in &self.dark {
+            changed |= flag.swap(dark, Ordering::AcqRel) != dark;
+        }
+        changed
     }
 }

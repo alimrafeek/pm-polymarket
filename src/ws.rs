@@ -395,6 +395,9 @@ async fn run_one_connection(
         let verdict: Mutex<Option<HashSet<String>>> = Mutex::new(None);
         let outcome =
             connect_and_run(&conn, &live, &books, &verdict, assigned.as_mut(), &mut budget).await;
+        // WS_HEALTH D1: whatever ended it, this socket no longer keeps these books. Before the
+        // strikes and before the wait.
+        darken(&live, &books);
 
         if let Some(missing) = verdict.into_inner() {
             // Stop quoting anything the venue declined to confirm, now rather than at the fifth
@@ -553,6 +556,21 @@ async fn blank_books(asset_ids: &[String], books: &PolyBooks) {
         token.asks.lock().await.clear();
         token.notify();
     }
+}
+
+/// WS_HEALTH D1: the socket carrying `asset_ids` has ended, so none of their books is kept up to
+/// date until the next connect's snapshot. Turn each token dark and wake its markets, only where a
+/// flag turned. Returns how many tokens turned. The levels stay exactly as they are (D2, WH-T1).
+fn darken(asset_ids: &[String], books: &PolyBooks) -> usize {
+    let mut turned = 0;
+    for id in asset_ids {
+        let Some(token) = books.unit(id) else { continue };
+        if token.set_dark(true) {
+            token.notify();
+            turned += 1;
+        }
+    }
+    turned
 }
 
 /// Log the rehab tokens that snapshotted this cycle, once each. This is the line that answers
@@ -1221,6 +1239,9 @@ async fn apply_book_snapshot(book: &Value, books: &PolyBooks, recv_us: u64) -> R
     // POLY_BOOK_CHECK BC§4.5: a fresh book clears a wrong token (not a held one, P-6).
     let events = token.check.on_snapshot(recv_us / 1_000);
     log_check_events("", &token.label, &events);
+    // WS_HEALTH D1/D3: a `book` is the whole book again, written above, so the token is lit. After
+    // the write, never before it (WH-T2). A `price_change` never clears.
+    token.set_dark(false);
     token.notify();
     Ok(())
 }
@@ -1400,6 +1421,7 @@ mod tests {
             change: vec![Arc::new(Notify::new())],
             stamp: Arc::default(),
             check: Default::default(),
+            dark: Vec::new(),
         }
     }
 
@@ -2839,5 +2861,127 @@ mod tests {
         assert_eq!(KEEPALIVE_EVERY, Duration::from_secs(10));
         assert_eq!(IDLE_TIMEOUT, Duration::from_secs(90));
         assert!(IDLE_TIMEOUT > 5 * KEEPALIVE_EVERY);
+    }
+
+    /// WS_HEALTH: a token with two feed-dark flags, both lit, as a team market and its twin give
+    /// it (one slot each).
+    fn book_with_two_flags(label: &str) -> PolyTokenBook {
+        let mut book = book_with_levels(label);
+        book.dark = vec![
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ];
+        book
+    }
+
+    /// WS_HEALTH: each of the token's feed-dark flags, in order.
+    fn flags(token: &PolyTokenBook) -> Vec<bool> {
+        token.dark.iter().map(|f| f.load(Ordering::Acquire)).collect()
+    }
+
+    /// WS_HEALTH: a token's levels as `(price, size)` pairs: `(bids, asks)`.
+    async fn quote(token: &PolyTokenBook) -> (Vec<(f64, f64)>, Vec<(f64, f64)>) {
+        let pairs = |side: &[OrderBookLevel]| side.iter().map(|l| (l.price, l.size)).collect();
+        (pairs(&token.bids.lock().await), pairs(&token.asks.lock().await))
+    }
+
+    #[test]
+    fn wht1_set_dark_turns_every_flag_and_says_whether_any_changed() {
+        let token = book_with_two_flags("Market / YES");
+        assert!(token.set_dark(true), "both turned dark");
+        assert_eq!(flags(&token), [true, true]);
+        assert!(!token.set_dark(true), "already dark: nothing changed");
+        assert_eq!(flags(&token), [true, true]);
+        assert!(token.set_dark(false), "both turned lit");
+        assert_eq!(flags(&token), [false, false]);
+
+        let bare = book_with_levels("Market / NO");
+        assert!(!bare.set_dark(true), "no flags: nothing to turn");
+        assert!(!bare.set_dark(false));
+        assert!(!bare.set_dark(true));
+    }
+
+    /// WS_HEALTH: tokens "a" and "b", each with two lit flags, both subscribed.
+    fn two_flagged_tokens() -> PolyBooks {
+        Registry::from_map_active(HashMap::from([
+            ("a".to_string(), book_with_two_flags("Market A / YES")),
+            ("b".to_string(), book_with_two_flags("Market B / NO")),
+        ]))
+    }
+
+    /// WS_HEALTH: a `book` frame for "a" whose levels differ from `book_with_levels`'.
+    fn book_frame_for_a() -> String {
+        json!({
+            "event_type": "book",
+            "asset_id": "a",
+            "timestamp": "1700000000000",
+            "bids": [{ "price": "0.45", "size": "10" }],
+            "asks": [{ "price": "0.55", "size": "20" }],
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn wht2_darken_turns_each_known_token_once_and_leaves_its_levels() {
+        let books = two_flagged_tokens();
+
+        assert_eq!(darken(&ids(&["a", "b", "zz"]), &books), 2, "a and b turned; zz is unknown");
+        for id in ["a", "b"] {
+            let token = books.unit(id).unwrap();
+            assert_eq!(flags(&token), [true, true], "{id} is dark");
+            assert_eq!(
+                quote(&token).await,
+                (vec![(0.40, 100.0)], vec![(0.60, 100.0)]),
+                "{id}'s levels are untouched (WH-T1)"
+            );
+        }
+
+        assert_eq!(darken(&ids(&["a", "b", "zz"]), &books), 0, "already dark: none turned");
+    }
+
+    #[tokio::test]
+    async fn wht3_a_book_snapshot_lights_a_dark_routed_token() {
+        let books = two_flagged_tokens();
+        let a = books.unit("a").unwrap();
+        a.set_dark(true);
+
+        handle_message(&book_frame_for_a(), &books, &Mutex::new(HashSet::new()), 42).await.unwrap();
+
+        assert_eq!(flags(&a), [false, false], "lit by the snapshot");
+        assert_eq!(quote(&a).await, (vec![(0.45, 10.0)], vec![(0.55, 20.0)]), "its levels");
+    }
+
+    #[tokio::test]
+    async fn wht4_a_price_change_leaves_a_dark_routed_token_dark() {
+        let books = two_flagged_tokens();
+        let a = books.unit("a").unwrap();
+        a.set_dark(true);
+        let frame = json!({
+            "event_type": "price_change",
+            "timestamp": "1700000000000",
+            "price_changes": [{ "asset_id": "a", "price": "0.41", "size": "50", "side": "BUY" }],
+        })
+        .to_string();
+
+        handle_message(&frame, &books, &Mutex::new(HashSet::new()), 42).await.unwrap();
+
+        assert!(
+            a.bids.lock().await.iter().any(|l| l.price == 0.41 && l.size == 50.0),
+            "the change was applied"
+        );
+        assert_eq!(flags(&a), [true, true], "a price_change never lights (D3)");
+    }
+
+    #[tokio::test]
+    async fn wht5_a_book_snapshot_leaves_a_dark_token_that_is_not_routed_dark() {
+        let books = two_flagged_tokens();
+        books.deactivate(&ids(&["a"]));
+        let a = books.unit("a").unwrap();
+        a.set_dark(true);
+
+        handle_message(&book_frame_for_a(), &books, &Mutex::new(HashSet::new()), 42).await.unwrap();
+
+        assert_eq!(flags(&a), [true, true], "not routed: the frame is dropped, still dark");
+        assert_eq!(quote(&a).await, (vec![(0.40, 100.0)], vec![(0.60, 100.0)]), "levels untouched");
     }
 }
