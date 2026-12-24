@@ -609,6 +609,15 @@ fn json_f64(row: &Value, key: &str) -> Option<f64> {
     }
 }
 
+/// How long before an order's placement its trades are asked for, seconds. The margin is for a
+/// clock that differs from the venue's; the reader's `POLY_TRADES_BEFORE_S` is the same.
+const POLY_TRADES_BEFORE_S: u64 = 60;
+/// The `next_cursor` that marks the last page of a CLOB feed.
+const POLY_CURSOR_END: &str = "LTE=";
+/// The most pages one trades lookup reads. The captured feed's page holds up to 300 trades, so this
+/// is far past what one order's lifetime needs; reaching it is an error, not an end.
+const POLY_TRADES_MAX_PAGES: usize = 20;
+
 /// Lifetime shares of `order_id` that have traded, from the L2-authed CLOB GET /data/trades. The
 /// Polymarket analogue of Kalshi's `order_fills` — the authority for what TRADED, as opposed to
 /// [`get_poly_open_orders`], which only reports what is still RESTING. A filled order and a
@@ -618,33 +627,69 @@ fn json_f64(row: &Value, key: &str) -> Option<f64> {
 /// rejected, so `?id=` returns the whole unfiltered feed — hence the request carries no order id
 /// at all and the filtering is client-side, in [`parse_poly_order_trades`].
 ///
-/// Reads ONE page and does not follow `next_cursor`. That is an assumption, not a guarantee: the
-/// confirm path only ever asks about an order that traded seconds ago, and the feed is
-/// newest-first, so it is on page one. An order asked about long after the fact could page off.
+/// `placed_ms` is when the order was placed, ms since epoch. The request asks only for trades
+/// `after` that, less [`POLY_TRADES_BEFORE_S`]: an order cannot trade before it is placed. The
+/// filter is required, not a saving: from 22 Dec 2026 the unfiltered feed answered HTTP 500 for
+/// hours at a time while the filtered one kept working.
 ///
-/// An order with no trades is `Ok(0.0)` — a genuine cancel is a real answer, not a failure. A
-/// transport failure, a non-2xx, or a body that is not the expected `{"data": [...]}` envelope is
-/// `Err`: the call site turns `Err` into `RestFill::Unknown`, and answering `Ok(0.0)` when we
-/// could not ask would report a live fill as a cancel.
+/// Follows `next_cursor` to the end, because nobody has checked the order of the filtered feed. A
+/// new trade can shift rows from one page to the next, so each row counts once, by its `id`.
+///
+/// An order with no trades is `Ok(0.0)` — a genuine cancel is a real answer, not a failure. On any
+/// page, a transport failure, a non-2xx, a body that is not the expected `{"data": [...]}`
+/// envelope or a row with no `id` is `Err`, and so are a repeated cursor and more than
+/// [`POLY_TRADES_MAX_PAGES`] pages. Never a partial sum: the call site turns `Err` into
+/// `RestFill::Unknown`, but would take a low number as fact and report a live fill as a cancel.
 pub async fn get_poly_order_trades(
     trader: &crate::trade::PolyTrader,
     order_id: &str,
+    placed_ms: u64,
 ) -> Result<f64> {
-    let path = "/data/trades";
-    let response = trader.authed_get(path).await?;
-    let text = response.body;
-    if !(200..300).contains(&response.status) {
-        return Err(anyhow!("GET {path} failed: HTTP {}: {text}", response.status));
-    }
+    let after = (placed_ms / 1_000).saturating_sub(POLY_TRADES_BEFORE_S);
+    let base = format!("/data/trades?after={after}");
+    let mut path = base.clone();
+    let mut trades: Vec<Value> = Vec::new();
+    let mut counted: HashSet<String> = HashSet::new();
+    let mut cursors: HashSet<String> = HashSet::new();
+    for _ in 0..POLY_TRADES_MAX_PAGES {
+        let response = trader.authed_get(&path).await?;
+        let text = response.body;
+        if !(200..300).contains(&response.status) {
+            return Err(anyhow!("GET {path} failed: HTTP {}: {text}", response.status));
+        }
 
-    let body: Value = serde_json::from_str(&text)?;
-    // Unlike /positions, this endpoint answers with an object wrapping a `data` array. A body
-    // without one is a schema we do not understand, and must not be summed to a confident zero.
-    if !body.get("data").is_some_and(Value::is_array) {
-        return Err(anyhow!("GET {path}: response carries no `data` array: {text}"));
-    }
+        let body: Value = serde_json::from_str(&text)?;
+        // Unlike /positions, this endpoint answers with an object wrapping a `data` array. A body
+        // without one is a schema we do not understand, and must not be summed to a confident zero.
+        let Some(rows) = body.get("data").and_then(Value::as_array) else {
+            return Err(anyhow!("GET {path}: response carries no `data` array: {text}"));
+        };
+        for row in rows {
+            let id = row
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("GET {path}: a trade carries no `id`: {row}"))?;
+            if counted.insert(id.to_string()) {
+                trades.push(row.clone());
+            }
+        }
 
-    Ok(parse_poly_order_trades(&body, order_id))
+        let cursor = match body.get("next_cursor") {
+            None | Some(Value::Null) => "",
+            Some(Value::String(cursor)) => cursor,
+            Some(other) => {
+                return Err(anyhow!("GET {path}: `next_cursor` is not a string: {other}"));
+            }
+        };
+        if rows.is_empty() || cursor.is_empty() || cursor == POLY_CURSOR_END {
+            return Ok(parse_poly_order_trades(&serde_json::json!({ "data": trades }), order_id));
+        }
+        if !cursors.insert(cursor.to_string()) {
+            return Err(anyhow!("GET {path}: the venue gave the cursor {cursor} twice"));
+        }
+        path = format!("{base}&next_cursor={cursor}");
+    }
+    Err(anyhow!("GET {base}: more than {POLY_TRADES_MAX_PAGES} pages"))
 }
 
 /// Sum OUR maker-side matched size for `order_id` out of a GET /data/trades body. Pure, so it can
@@ -2101,5 +2146,195 @@ mod tests {
             (traded - top_level_size).abs() > 1.0,
             "our slice must not equal the row's top-level size, or the test proves nothing"
         );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // GET /data/trades, the lookup itself: the `after` filter and the paging.
+    // ---------------------------------------------------------------------------------------
+
+    /// Answers each request with the next scripted `(status, body)` and records its path. A
+    /// request past the script is a transport failure.
+    #[derive(Debug)]
+    struct TradesVenue {
+        answers: std::sync::Mutex<std::collections::VecDeque<(u16, String)>>,
+        paths: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl TradesVenue {
+        fn new(answers: Vec<(u16, Value)>) -> Arc<Self> {
+            let answers = answers.into_iter().map(|(status, body)| (status, body.to_string()));
+            Arc::new(Self {
+                answers: std::sync::Mutex::new(answers.collect()),
+                paths: Default::default(),
+            })
+        }
+        fn paths(&self) -> Vec<String> {
+            self.paths.lock().unwrap().clone()
+        }
+    }
+
+    impl venue_core::transport::VenueTransport for TradesVenue {
+        fn send<'a>(
+            &'a self,
+            req: venue_core::transport::VenueRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<venue_core::transport::VenueResponse>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                let venue_core::transport::VenueOp::Http { path, .. } = req.op else {
+                    return Err(anyhow!("the trades lookup sent an order"));
+                };
+                self.paths.lock().unwrap().push(path);
+                let (status, body) = self
+                    .answers
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .ok_or_else(|| anyhow!("no more answers"))?;
+                Ok(venue_core::transport::VenueResponse { status, body, elapsed_ms: 1, warm: true })
+            })
+        }
+        fn is_direct(&self) -> bool {
+            false
+        }
+        fn label(&self) -> &'static str {
+            "trades-test"
+        }
+    }
+
+    const PLACED_MS: u64 = 1_795_000_000_999;
+    const FIRST_PATH: &str = "/data/trades?after=1794999940";
+
+    async fn lookup(venue: &Arc<TradesVenue>, placed_ms: u64) -> Result<f64> {
+        let trader = crate::trade::PolyTrader::via_transport(venue.clone());
+        get_poly_order_trades(&trader, FILLED_ID, placed_ms).await
+    }
+
+    /// The captured fill of [`FILLED_ID`] as trade `id`, for `matched` shares.
+    fn fill(id: &str, matched: &str) -> Value {
+        let mut r = row(ROW_OURS_FILLED);
+        r["id"] = json!(id);
+        r["maker_orders"][0]["matched_amount"] = json!(matched);
+        r
+    }
+
+    fn trades_page(rows: Vec<Value>, next_cursor: &str) -> (u16, Value) {
+        (200, json!({ "data": rows, "next_cursor": next_cursor }))
+    }
+
+    #[tokio::test]
+    async fn trades_lookup_asks_from_a_minute_before_the_placement() {
+        let venue = TradesVenue::new(vec![trades_page(vec![fill("t1", "15.88")], "LTE=")]);
+        let traded = lookup(&venue, PLACED_MS).await.unwrap();
+        assert!((traded - 15.88).abs() < 1e-9, "got {traded}");
+        assert_eq!(venue.paths(), [FIRST_PATH]);
+
+        for placed_ms in [0, 59_999, 60_000] {
+            let venue = TradesVenue::new(vec![trades_page(vec![], "LTE=")]);
+            lookup(&venue, placed_ms).await.unwrap();
+            assert_eq!(venue.paths(), ["/data/trades?after=0"], "placed_ms {placed_ms}");
+        }
+    }
+
+    #[tokio::test]
+    async fn trades_lookup_sums_the_fills_of_every_page() {
+        let venue = TradesVenue::new(vec![
+            trades_page(vec![row(ROW_OURS_TAKER), fill("t1", "4")], "MzAw"),
+            trades_page(vec![fill("t2", "6")], "NjAw"),
+            trades_page(vec![fill("t3", "1")], "LTE="),
+        ]);
+        let traded = lookup(&venue, PLACED_MS).await.unwrap();
+        assert!((traded - 11.0).abs() < 1e-9, "got {traded}");
+        assert_eq!(
+            venue.paths(),
+            [
+                FIRST_PATH.to_string(),
+                format!("{FIRST_PATH}&next_cursor=MzAw"),
+                format!("{FIRST_PATH}&next_cursor=NjAw"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn trades_lookup_counts_a_trade_on_two_pages_once() {
+        let venue = TradesVenue::new(vec![
+            trades_page(vec![fill("t1", "4"), fill("t2", "6")], "MzAw"),
+            trades_page(vec![fill("t2", "6"), fill("t3", "1")], "LTE="),
+        ]);
+        let traded = lookup(&venue, PLACED_MS).await.unwrap();
+        assert!((traded - 11.0).abs() < 1e-9, "got {traded}");
+    }
+
+    /// A page 2 that fails in any way is an `Err`, never page 1's 4 shares.
+    #[tokio::test]
+    async fn trades_lookup_fails_whole_when_page_two_fails() {
+        let mut no_id = fill("t2", "6");
+        no_id.as_object_mut().unwrap().remove("id");
+        let second_pages = [
+            Some((500, json!({}))),
+            Some((200, json!({ "error": "no data" }))),
+            Some(trades_page(vec![no_id], "LTE=")),
+            Some((200, json!({ "data": [fill("t2", "6")], "next_cursor": 600 }))),
+            // The transport itself fails.
+            None,
+        ];
+        for second in second_pages {
+            let case = format!("{second:?}");
+            let mut answers = vec![trades_page(vec![fill("t1", "4")], "MzAw")];
+            answers.extend(second);
+            let venue = TradesVenue::new(answers);
+            let got = lookup(&venue, PLACED_MS).await;
+            assert!(got.is_err(), "{case}: got {got:?}");
+            assert_eq!(venue.paths().len(), 2, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn trades_lookup_refuses_a_repeated_cursor() {
+        let venue = TradesVenue::new(vec![
+            trades_page(vec![fill("t1", "4")], "MzAw"),
+            trades_page(vec![fill("t2", "6")], "MzAw"),
+            trades_page(vec![fill("t3", "1")], "LTE="),
+        ]);
+        let err = lookup(&venue, PLACED_MS).await.unwrap_err();
+        assert!(format!("{err:#}").contains("twice"), "{err:#}");
+        assert_eq!(venue.paths().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn trades_lookup_refuses_a_feed_past_the_page_limit() {
+        let pages = |n: usize| {
+            (0..n)
+                .map(|i| trades_page(vec![fill(&format!("t{i}"), "1")], &format!("c{i}")))
+                .collect()
+        };
+        let venue = TradesVenue::new(pages(POLY_TRADES_MAX_PAGES + 1));
+        let err = lookup(&venue, PLACED_MS).await.unwrap_err();
+        assert!(format!("{err:#}").contains("pages"), "{err:#}");
+        assert_eq!(venue.paths().len(), POLY_TRADES_MAX_PAGES);
+    }
+
+    /// Every way the feed ends: no trades at all, a missing, null or empty cursor, and a page with
+    /// no rows, which ends it even with a cursor.
+    #[tokio::test]
+    async fn trades_lookup_ends_where_the_feed_does() {
+        for cursor in ["LTE=", "", "MzAw"] {
+            let venue = TradesVenue::new(vec![trades_page(vec![], cursor)]);
+            assert_eq!(lookup(&venue, PLACED_MS).await.unwrap(), 0.0, "cursor {cursor:?}");
+            assert_eq!(venue.paths(), [FIRST_PATH], "cursor {cursor:?}");
+        }
+        for body in [
+            json!({ "data": [fill("t1", "4")] }),
+            json!({ "data": [fill("t1", "4")], "next_cursor": null }),
+            json!({ "data": [fill("t1", "4")], "next_cursor": "" }),
+        ] {
+            let venue = TradesVenue::new(vec![(200, body)]);
+            assert_eq!(lookup(&venue, PLACED_MS).await.unwrap(), 4.0);
+            assert_eq!(venue.paths(), [FIRST_PATH]);
+        }
     }
 }
