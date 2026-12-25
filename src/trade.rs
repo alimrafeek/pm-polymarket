@@ -501,6 +501,17 @@ impl PolyTrader {
         )
     }
 
+    /// What [`crate::approvals`] needs for a relayer batch: the owner EOA, the deposit wallet, and
+    /// a signer of one 32-byte digest (plain 65 bytes). The key itself stays in this module.
+    /// `None` in gateway mode.
+    pub(crate) fn batch_owner(
+        &self,
+    ) -> Option<(Address, Address, impl Fn(&B256) -> Result<String> + '_)> {
+        let signer = self.signer.as_ref()?;
+        let sign = move |digest: &B256| sign_digest_hex(&signer.signing_key, digest);
+        Some((signer.eoa, signer.funder, sign))
+    }
+
     /// The owner EOA. **`Address::ZERO` in gateway mode**, where this process genuinely does not
     /// know it: only the CLI reads this (a startup line and the `poly-*` manual commands), and the
     /// CLI is always Direct.

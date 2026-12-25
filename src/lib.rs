@@ -1,9 +1,14 @@
+pub mod approvals;
 pub mod book_check;
 pub mod rest;
 pub mod trade;
 pub mod types;
 pub mod ws;
 
+pub use approvals::{
+    approvals_client, read_approvals, Approval, ApprovalClass, ApprovalKind, GrantError, ReadError,
+    RelayerAuth, APPROVALS,
+};
 pub use book_check::BookCheck;
 pub use rest::{
     cancel_poly_order, get_poly_balance, get_poly_market_data, get_poly_marked_positions,
