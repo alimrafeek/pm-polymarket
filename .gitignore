@@ -1,1 +1,4 @@
 /target
+# `log_event` writes relative to the process CWD, and `cargo test -p pm-polymarket` runs with CWD set
+# to this directory — so the test suite grows a `logs/` tree here.
+/logs

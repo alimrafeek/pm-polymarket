@@ -2,10 +2,13 @@
 //! **deposit wallet flow**.
 //!
 //! Venue rules encoded here: prices must sit on the market's tick grid, sizes are shares with at
-//! most 2 decimals, and normal vs neg-risk markets settle through *different* exchange contracts
-//! (changing the EIP-712 domain, hence the signature). V2 signs a slimmer order struct than V1 —
-//! taker/expiration/nonce/feeRateBps are gone, replaced by a millisecond `timestamp` plus zeroed
-//! `metadata`/`builder` bytes32 fields — against new exchange contracts with domain version "2".
+//! most 2 decimals, and markets settle through one of *three* exchange contracts (changing the
+//! EIP-712 domain, hence the signature): a Gamma `v1` market through the standard or the neg-risk
+//! exchange with domain version "2", a `v2` market through one V2 exchange with domain version
+//! "3", whatever its negRisk ([`exchange_domain`]). The "V2" in the older constants' names is the
+//! CLOB's order format; [`PolyProtocol::V2`] is Gamma's market version. The CLOB's V2 order struct
+//! is slimmer than its V1 — taker/expiration/nonce/feeRateBps are gone, replaced by a millisecond
+//! `timestamp` plus zeroed `metadata`/`builder` bytes32 fields — and all three contracts take it.
 //! `expiration` is still sent in the POST /order body but is no longer part of the signature.
 //!
 //! Since Polymarket's 2026 account migration the CLOB only accepts makers that are **deposit
@@ -50,7 +53,7 @@ use venue_core::trade::{
     sign_digest_hex, venue_http_builder, NotSent, ProbeRun, Side, VenueRejected,
 };
 use venue_core::transport::{
-    Direct, Intent, OrderIntent, RequestAuth, VenueKind, VenueRequest, VenueResponse,
+    Direct, Intent, OrderIntent, PolyProtocol, RequestAuth, VenueKind, VenueRequest, VenueResponse,
     VenueTransport,
 };
 
@@ -78,10 +81,16 @@ const ORDER_NAME: &str = "Polymarket CTF Exchange";
 const ORDER_VERSION: &str = "2";
 
 // Normal and neg-risk markets verify against different exchange contracts; signing against the
-// wrong one gets the order rejected. The per-market negRisk flag picks the contract.
+// wrong one gets the order rejected. The per-market negRisk flag picks the contract on a v1 market.
 const EXCHANGE_CONTRACT_NORMAL_V2: Address = address!("0xE111180000d2663C0091e4f400237545B87B996B");
 const EXCHANGE_CONTRACT_NEG_RISK_V2: Address =
     address!("0xe2222d279d744050d28e00520010520000310F59");
+
+// A Protocol V2 market (Gamma `version` v2) verifies against one contract, neg-risk or not, under
+// its own domain version.
+const EXCHANGE_CONTRACT_PROTOCOL_V2: Address =
+    address!("0xe3333700cA9d93003F00f0F71f8515005F6c00Aa");
+const ORDER_VERSION_PROTOCOL_V2: &str = "3";
 
 /// pUSD, like USDC before it, is a 6-decimals token.
 const COLLATERAL_DECIMALS: u32 = 6;
@@ -626,6 +635,7 @@ impl PolyTrader {
             size,
             tick_size,
             intent.neg_risk,
+            intent.protocol,
             order_type,
         )
         .await
@@ -655,11 +665,20 @@ impl PolyTrader {
         size: Decimal,
         tick_size: Decimal,
         neg_risk: bool,
+        protocol: Option<PolyProtocol>,
         order_type: PolyOrderType,
     ) -> Result<PolyOrderAck> {
         let resp = self
             .send_order(
-                market_subtitle, token_id, side, price, size, tick_size, neg_risk, order_type,
+                market_subtitle,
+                token_id,
+                side,
+                price,
+                size,
+                tick_size,
+                neg_risk,
+                protocol,
+                order_type,
             )
             .await?;
         let status = resp.status;
@@ -703,6 +722,7 @@ impl PolyTrader {
         size: Decimal,
         tick_size: Decimal,
         neg_risk: bool,
+        protocol: Option<PolyProtocol>,
         order_type: PolyOrderType,
     ) -> Result<VenueResponse> {
         log_event(
@@ -732,6 +752,13 @@ impl PolyTrader {
                 (size * price).normalize()
             )));
         }
+        // Before the mode split, so neither mode signs or asks for an order on a market of unknown
+        // version. Never read as v1.
+        let Some(protocol) = protocol else {
+            return Err(NotSent::wrap(anyhow!(
+                "polymarket order {side:?} {size} @ {price}: unknown protocol version; not sent"
+            )));
+        };
         let what = format!("polymarket order {} {side:?} {size} @ {price}", order_type.wire());
         let resp = match self.signer.as_ref() {
             // Direct: this process holds the key, so it builds, signs and sends exactly as before.
@@ -745,18 +772,7 @@ impl PolyTrader {
                 let order =
                     build_limit_order(token_id, price, size, side, tick_size, signer.funder)?;
 
-                let exchange_contract = if neg_risk {
-                    EXCHANGE_CONTRACT_NEG_RISK_V2
-                } else {
-                    EXCHANGE_CONTRACT_NORMAL_V2
-                };
-                let domain = Eip712Domain {
-                    name: Some(ORDER_NAME.into()),
-                    version: Some(ORDER_VERSION.into()),
-                    chain_id: Some(U256::from(CHAIN_ID)),
-                    verifying_contract: Some(exchange_contract),
-                    ..Eip712Domain::default()
-                };
+                let domain = exchange_domain(protocol, neg_risk);
                 let signature_hex = sign_order_erc7739(&signer.signing_key, &order, &domain)?;
 
                 let payload = SignedOrderPayload {
@@ -805,6 +821,7 @@ impl PolyTrader {
                     gtd_lifetime_secs: order_type.gtd_lifetime_secs(),
                     topic_id: None,
                     buy_fee_pad: None,
+                    protocol: Some(protocol),
                 };
                 self.transport
                     .send(VenueRequest::order(VenueKind::Poly, intent))
@@ -1034,6 +1051,22 @@ fn snap_to_tick(price: Decimal, tick: Decimal) -> Result<Decimal> {
 /// decimals, which is all Polymarket accepts for a market buy's maker amount (POLY_TICK_SPEC D5).
 fn market_buy_amount_ok(size: Decimal, price: Decimal) -> bool {
     (size * price).normalize().scale() <= 2
+}
+
+/// PV§2.2's table. The only place an exchange contract is chosen.
+fn exchange_domain(protocol: PolyProtocol, neg_risk: bool) -> Eip712Domain {
+    let (contract, version) = match (protocol, neg_risk) {
+        (PolyProtocol::V1, false) => (EXCHANGE_CONTRACT_NORMAL_V2, ORDER_VERSION),
+        (PolyProtocol::V1, true) => (EXCHANGE_CONTRACT_NEG_RISK_V2, ORDER_VERSION),
+        (PolyProtocol::V2, _) => (EXCHANGE_CONTRACT_PROTOCOL_V2, ORDER_VERSION_PROTOCOL_V2),
+    };
+    Eip712Domain {
+        name: Some(ORDER_NAME.into()),
+        version: Some(version.into()),
+        chain_id: Some(U256::from(CHAIN_ID)),
+        verifying_contract: Some(contract),
+        ..Eip712Domain::default()
+    }
 }
 
 fn build_limit_order(
@@ -1753,5 +1786,272 @@ mod tests {
         assert!(ack.success);
         assert_eq!(ack.making_amount, None);
         assert_eq!(ack.taking_amount, None);
+    }
+
+    /// The token of the PVT-14 vector: a Protocol V2 market's.
+    const V2_TOKEN: &str =
+        "943254109946581147427404826393529380050216195803146762423938572389086920960";
+
+    /// One fixed order: BUY 10 at 0.40 from [`DEPOSIT`], with the salt and time of the PVT-14
+    /// vector.
+    fn fixed_order() -> Order {
+        Order {
+            salt: U256::from(875_900_000_000u64),
+            maker: DEPOSIT,
+            signer: DEPOSIT,
+            tokenId: U256::from_str(V2_TOKEN).unwrap(),
+            makerAmount: U256::from(4_000_000u64),
+            takerAmount: U256::from(10_000_000u64),
+            side: 0,
+            signatureType: SIGNATURE_TYPE_POLY_1271,
+            timestamp: U256::from(1_751_800_000_000u64),
+            metadata: B256::ZERO,
+            builder: B256::ZERO,
+        }
+    }
+
+    /// **PVT-12.** PV§2.2's table, all four cells, with the addresses written out.
+    #[test]
+    fn pvt12_exchange_domain_follows_the_table() {
+        use PolyProtocol::{V1, V2};
+        let v2 = address!("0xe3333700cA9d93003F00f0F71f8515005F6c00Aa");
+        for (protocol, neg_risk, contract, version) in [
+            (V1, false, address!("0xE111180000d2663C0091e4f400237545B87B996B"), "2"),
+            (V1, true, address!("0xe2222d279d744050d28e00520010520000310F59"), "2"),
+            (V2, false, v2, "3"),
+            (V2, true, v2, "3"),
+        ] {
+            let domain = exchange_domain(protocol, neg_risk);
+            let what = format!("{protocol:?} neg_risk={neg_risk}");
+            assert_eq!(domain.verifying_contract, Some(contract), "{what}");
+            assert_eq!(domain.version.as_deref(), Some(version), "{what}");
+            assert_eq!(domain.name.as_deref(), Some("Polymarket CTF Exchange"), "{what}");
+            assert_eq!(domain.chain_id, Some(U256::from(137u64)), "{what}");
+            assert_eq!(domain.salt, None, "{what}");
+        }
+    }
+
+    /// **PVT-13.** A V2 signature's wrap carries the V2 domain's separator at bytes 65 to 97, and
+    /// after it is the same as the v1 one. The inner signature recovers to the owner EOA over the
+    /// digest under that separator.
+    #[test]
+    fn pvt13_a_v2_signature_is_wrapped_under_the_v2_separator() {
+        use k256::ecdsa::VerifyingKey;
+
+        let (key, eoa) = parse_private_key(ANVIL_KEY).unwrap();
+        let order = fixed_order();
+        let v2_domain = Eip712Domain {
+            name: Some("Polymarket CTF Exchange".into()),
+            version: Some("3".into()),
+            chain_id: Some(U256::from(137u64)),
+            verifying_contract: Some(address!("0xe3333700cA9d93003F00f0F71f8515005F6c00Aa")),
+            ..Eip712Domain::default()
+        };
+        let sign = |protocol| {
+            let domain = exchange_domain(protocol, false);
+            let sig = sign_order_erc7739(&key, &order, &domain).unwrap();
+            hex::decode(sig.trim_start_matches("0x")).unwrap()
+        };
+        let v1 = sign(PolyProtocol::V1);
+        let v2 = sign(PolyProtocol::V2);
+
+        assert_eq!(&v2[65..97], v2_domain.separator().as_slice());
+        assert_eq!(v2.len(), v1.len());
+        assert_eq!(&v2[97..], &v1[97..], "contents hash, contents type and length");
+        assert_ne!(&v2[..65], &v1[..65]);
+
+        let typed_data_sign_type = format!(
+            "TypedDataSign(Order contents,string name,string version,uint256 chainId,\
+             address verifyingContract,bytes32 salt){}",
+            Order::eip712_root_type()
+        );
+        let mut words = Vec::new();
+        words.extend_from_slice(keccak256(typed_data_sign_type.as_bytes()).as_slice());
+        words.extend_from_slice(order.eip712_hash_struct().as_slice());
+        words.extend_from_slice(keccak256(b"DepositWallet").as_slice());
+        words.extend_from_slice(keccak256(b"1").as_slice());
+        words.extend_from_slice(B256::from(U256::from(137u64)).as_slice());
+        words.extend_from_slice(B256::left_padding_from(DEPOSIT.as_slice()).as_slice());
+        words.extend_from_slice(B256::ZERO.as_slice());
+        let mut preimage = vec![0x19u8, 0x01];
+        preimage.extend_from_slice(v2_domain.separator().as_slice());
+        preimage.extend_from_slice(keccak256(&words).as_slice());
+        let digest = keccak256(&preimage);
+
+        let sig = k256::ecdsa::Signature::from_slice(&v2[..64]).unwrap();
+        let recid = k256::ecdsa::RecoveryId::from_byte(v2[64] - 27).unwrap();
+        let recovered = VerifyingKey::recover_from_prehash(digest.as_slice(), &sig, recid).unwrap();
+        let pub_bytes = recovered.to_encoded_point(false);
+        let rec_addr = Address::from_slice(&keccak256(&pub_bytes.as_bytes()[1..])[12..]);
+        assert_eq!(rec_addr, eoa);
+    }
+
+    /// **PVT-14.** Known answer from Polymarket's own client, `@polymarket/clob-client-v2` 1.3.2,
+    /// `OrderBuilder.buildOrder` on the `positionID` path (made offline on 26 Dec 2026).
+    ///
+    /// Inputs: the public Anvil key [`ANVIL_KEY`]; deposit wallet [`DEPOSIT`] as maker and signer;
+    /// positionID [`V2_TOKEN`]; BUY, price 0.4, size 10, tick 0.01, negRisk true; signature type 3;
+    /// salt 875900000000 and timestamp 1751800000000 (the client's random and clock were fixed);
+    /// metadata and builder zero. The client signed for chain 137 under domain version "3" and
+    /// contract `0xe3333700cA9d93003F00f0F71f8515005F6c00Aa`.
+    #[test]
+    fn pvt14_a_v2_signature_equals_polymarkets_own_client() {
+        let (key, _) = parse_private_key(ANVIL_KEY).unwrap();
+        let domain = exchange_domain(PolyProtocol::V2, true);
+        let ours = sign_order_erc7739(&key, &fixed_order(), &domain).unwrap();
+        let theirs = concat!(
+            "0x2ed2980e648d675f8a7232b4ccfa7031dff6aff0768147342f79320d238cc7d444b5a08542a3953c70416cc702b76b",
+            "1b69d6671dfb1c67543195e9892c53a89f1c466c63910185bbd55e8679264200c4e0abdcbb0c6264eb3d41d13326022e",
+            "095b75dcd77646281b97f940cf667d5e76006a89531ff80c616b6ef40be24ca201024f726465722875696e7432353620",
+            "73616c742c61646472657373206d616b65722c61646472657373207369676e65722c75696e7432353620746f6b656e49",
+            "642c75696e74323536206d616b6572416d6f756e742c75696e743235362074616b6572416d6f756e742c75696e743820",
+            "736964652c75696e7438207369676e6174757265547970652c75696e743235362074696d657374616d702c6279746573",
+            "3332206d657461646174612c62797465733332206275696c6465722900ba",
+        );
+        assert_eq!(ours, theirs);
+    }
+
+    /// A transport that counts what reaches it and answers nothing. `Clone` shares the count.
+    #[derive(Debug, Clone, Default)]
+    struct CountingTransport(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl VenueTransport for CountingTransport {
+        fn send<'a>(
+            &'a self,
+            _req: VenueRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<VenueResponse>> + Send + 'a>>
+        {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { anyhow::bail!("counted, not sent") })
+        }
+        fn is_direct(&self) -> bool {
+            false
+        }
+        fn label(&self) -> &'static str {
+            "counting"
+        }
+    }
+
+    /// **PVT-15.** An order of unknown version is `NotSent` in both modes, and nothing reaches the
+    /// transport. The same order as v1 does reach it, so the zero count means something.
+    #[tokio::test]
+    async fn pvt15_an_unknown_version_is_not_sent_in_either_mode() {
+        for direct in [true, false] {
+            let fake = CountingTransport::default();
+            // Built by hand in both modes: `from_parts` gives a trader on the real CLOB.
+            let signer = direct.then(|| {
+                let (signing_key, eoa) = parse_private_key(ANVIL_KEY).unwrap();
+                PolySigner {
+                    signing_key,
+                    eoa,
+                    api_key: Uuid::nil(),
+                    funder: DEPOSIT,
+                    http: reqwest::Client::new(),
+                }
+            });
+            let trader = PolyTrader { transport: Arc::new(fake.clone()), signer };
+            let count = || fake.0.load(std::sync::atomic::Ordering::SeqCst);
+            let place = |protocol| {
+                trader.place_order(
+                    "pvt15",
+                    V2_TOKEN,
+                    Side::Buy,
+                    dec!(0.4),
+                    dec!(10),
+                    dec!(0.01),
+                    false,
+                    protocol,
+                    PolyOrderType::Fak,
+                )
+            };
+
+            let err = place(None).await.expect_err("an unknown version must not trade");
+            assert_eq!(count(), 0, "direct={direct}: an order reached the transport: {err:#}");
+            assert!(is_definitive_no_fill(&err), "direct={direct}: {err:#}");
+            assert!(err.chain().any(|c| c.is::<NotSent>()), "direct={direct}: {err:#}");
+
+            place(Some(PolyProtocol::V1)).await.expect_err("the fake answers nothing");
+            assert_eq!(count(), 1, "direct={direct}");
+        }
+    }
+
+    /// A transport that keeps the bodies of the requests it gets and answers none.
+    #[derive(Debug, Clone, Default)]
+    struct BodyTransport(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl VenueTransport for BodyTransport {
+        fn send<'a>(
+            &'a self,
+            req: VenueRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<VenueResponse>> + Send + 'a>>
+        {
+            if let venue_core::transport::VenueOp::Http { body: Some(body), .. } = req.op {
+                self.0.lock().unwrap().push(body);
+            }
+            Box::pin(async { anyhow::bail!("kept, not sent") })
+        }
+        fn is_direct(&self) -> bool {
+            true
+        }
+        fn label(&self) -> &'static str {
+            "body"
+        }
+    }
+
+    /// The gateway's half of the path (review finding F1): the `protocol` of an intent chooses the
+    /// domain that the Direct-mode trader signs under.
+    #[tokio::test]
+    async fn f1_an_intents_protocol_reaches_the_signature() {
+        use PolyProtocol::{V1, V2};
+        let v2 = address!("0xe3333700cA9d93003F00f0F71f8515005F6c00Aa");
+        for (protocol, neg_risk, contract, version) in [
+            (V1, false, address!("0xE111180000d2663C0091e4f400237545B87B996B"), "2"),
+            (V1, true, address!("0xe2222d279d744050d28e00520010520000310F59"), "2"),
+            (V2, false, v2, "3"),
+            (V2, true, v2, "3"),
+        ] {
+            let what = format!("{protocol:?} neg_risk={neg_risk}");
+            let fake = BodyTransport::default();
+            let (signing_key, eoa) = parse_private_key(ANVIL_KEY).unwrap();
+            let signer = PolySigner {
+                signing_key,
+                eoa,
+                api_key: Uuid::nil(),
+                funder: DEPOSIT,
+                http: reqwest::Client::new(),
+            };
+            let trader = PolyTrader { transport: Arc::new(fake.clone()), signer: Some(signer) };
+            let intent = OrderIntent {
+                market: "f1".into(),
+                token_id: V2_TOKEN.into(),
+                side: Side::Buy,
+                price: "0.4".into(),
+                size: "10".into(),
+                tick_size: Some("0.01".into()),
+                neg_risk,
+                order_type: Some("FAK".into()),
+                post_only: false,
+                gtd_lifetime_secs: None,
+                topic_id: None,
+                buy_fee_pad: None,
+                protocol: Some(protocol),
+            };
+
+            trader.place_order_from_intent(&intent).await.expect_err("the fake answers nothing");
+
+            let bodies = fake.0.lock().unwrap();
+            assert_eq!(bodies.len(), 1, "{what}");
+            let body: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+            let sig = body["order"]["signature"].as_str().expect("a signature");
+            let sig = hex::decode(sig.trim_start_matches("0x")).unwrap();
+            let domain = Eip712Domain {
+                name: Some("Polymarket CTF Exchange".into()),
+                version: Some(version.into()),
+                chain_id: Some(U256::from(137u64)),
+                verifying_contract: Some(contract),
+                ..Eip712Domain::default()
+            };
+            assert_eq!(&sig[65..97], domain.separator().as_slice(), "{what}");
+        }
     }
 }
