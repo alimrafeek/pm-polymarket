@@ -3,6 +3,7 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, Notify};
 use venue_core::book::BookStamp;
 use venue_core::book::OrderBookLevel;
+use venue_core::transport::PolyProtocol;
 
 use crate::book_check::BookCheck;
 
@@ -61,6 +62,10 @@ pub struct PolymarketMarketDetails {
     /// Whether this market settles through the neg-risk exchange contract, which changes the
     /// EIP-712 domain orders must be signed against. From the market-level `negRisk` flag.
     pub neg_risk: bool,
+    /// Gamma's market-level `version`: which contracts the market settles through. `None` when it
+    /// is absent or unknown, or a v2 market's `positionIds` differ from its `clobTokenIds`, and
+    /// wherever these details were not built by the parser.
+    pub protocol: Option<PolyProtocol>,
     pub yes_token_id: String,
     pub no_token_id: String,
     /// Gamma's two outcome names in token order, `[YES token's, NO token's]` (TEAM_LINKS_SPEC TL§3):

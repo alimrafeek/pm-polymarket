@@ -6,6 +6,7 @@ use tokio::sync::Mutex;
 use crate::types::{PolymarketFeeSchedule, PolymarketMarketDetails, DEFAULT_MIN_ORDER_SIZE};
 use venue_core::log::{get_timestamp_ist, log_event, Ended, MarketSkip};
 use venue_core::trade::{marked_total, MarkSource, MarkedPosition, PortfolioValue};
+use venue_core::transport::PolyProtocol;
 
 fn get_value(obj: &Value, key: &str) -> Value {
     obj.get(key).cloned().unwrap_or(Value::Null)
@@ -60,7 +61,7 @@ pub fn iso8601_to_epoch(s: &str) -> Option<i64> {
 /// is the market's own address slug, kept for the alert notifier's links (`url_slug`). `question`
 /// names a sports event's main market, which has no `groupItemTitle` (TEAM_LINKS_SPEC TL§3.3).
 /// `secondsDelay` and `gameStartTime` feed the engine's live-game entry gate.
-const MARKET_FIELDS: [&str; 20] = [
+const MARKET_FIELDS: [&str; 22] = [
     "acceptingOrders",
     "active",
     "archived",
@@ -78,9 +79,11 @@ const MARKET_FIELDS: [&str; 20] = [
     "orderPriceMinTickSize",
     "outcomePrices",
     "outcomes",
+    "positionIds",
     "question",
     "secondsDelay",
     "slug",
+    "version",
 ];
 
 /// Gamma event lookup for one config slug, wrapped in the venue-standard read retry (3 attempts,
@@ -753,6 +756,20 @@ pub async fn cancel_poly_order(
     Ok(serde_json::from_str(&text)?)
 }
 
+/// The market's [`PolyProtocol`] from Gamma's `version`, or `None` when it cannot be traded. A v2
+/// market must also carry `positionIds` (a JSON array, not a string like `clobTokenIds`) equal to
+/// `clob_token_ids` in order, because books and orders are keyed by the token ids.
+fn market_protocol(market: &Value, clob_token_ids: &[String]) -> Option<PolyProtocol> {
+    let protocol = PolyProtocol::from_gamma(market.get("version")?.as_str()?)?;
+    if protocol == PolyProtocol::V2 {
+        let ids = market.get("positionIds")?.as_array()?;
+        if !ids.iter().map(Value::as_str).eq(clob_token_ids.iter().map(|id| Some(id.as_str()))) {
+            return None;
+        }
+    }
+    Some(protocol)
+}
+
 /// The market's YES token: the first element of `clobTokenIds` (a JSON array encoded as a string),
 /// when it is non-empty. `None` on any failure. It is the key the store gives the child
 /// (SETTLING S2S§2.3).
@@ -1043,6 +1060,18 @@ fn parse_market_detail_at(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
+        let protocol = market_protocol(market, &clob_token_ids);
+        if protocol.is_none() {
+            let reason = match market.get("version").and_then(Value::as_str) {
+                Some("v2") => "v2 with positionIds absent or not equal to clobTokenIds".to_string(),
+                _ => format!("version {:?} is not v1 or v2", market.get("version")),
+            };
+            eprintln!(
+                "[{}] : [poly] {outer_slug} / {market_slug}: protocol unknown: {reason}",
+                get_timestamp_ist()
+            );
+        }
+
         // Taker fees differ per market category, so the edge math must use this market's own
         // schedule. Fees disabled = fee-free market; fees enabled without a parseable schedule
         // also degrades to fee-free, but loudly — a silent zero here overstates every edge.
@@ -1079,6 +1108,7 @@ fn parse_market_detail_at(
             seconds_delay,
             game_start_time,
             neg_risk,
+            protocol,
             yes_token_id: clob_token_ids[0].clone(),
             no_token_id: clob_token_ids[1].clone(),
             outcome_labels,
@@ -1573,6 +1603,85 @@ mod tests {
         // rate × p(1−p) × shares, the on-chain-verified taker fee, on the live Spain ask.
         let fee = fs.taker_fee(0.5915, 1.0);
         assert!((fee - 0.05 * 0.5915 * 0.4085).abs() < 1e-12, "got {fee}");
+    }
+
+    /// P1's real Dota 2 row (V2), trimmed: `handoff/poly_protocol_v2/p1/v2_row.json`, 25 Dec 2026.
+    fn p1_v2_row() -> Value {
+        json!({
+            "slug": "will-dota-2-win-labor-of-love-steam-awards-20270102",
+            "version": "v2",
+            "negRisk": true,
+            "clobTokenIds": "[\"943254109946581147427404826393529380050216195803146762423938572389086920960\", \"943254109946581147427404826393529380050216195803146762423938572389086920961\"]",
+            "positionIds": [
+                "943254109946581147427404826393529380050216195803146762423938572389086920960",
+                "943254109946581147427404826393529380050216195803146762423938572389086920961"
+            ],
+            "outcomes": "[\"Yes\", \"No\"]",
+            "closed": false
+        })
+    }
+
+    /// P1's real v1 row, trimmed: `handoff/poly_protocol_v2/p1/v1_row.json`. It has no `positionIds`.
+    fn p1_v1_row() -> Value {
+        json!({
+            "slug": "will-the-democratic-party-win-the-popular-vote-in-the-2026-us-house-of-representatives-midterm-elections-by-between-0-and-2-487",
+            "version": "v1",
+            "negRisk": true,
+            "clobTokenIds": "[\"80550370256699871148261586860864666565203239872212368721692865921674988252695\", \"98770404693531918683823845034468044228023582658921011041380871819381072870662\"]",
+            "outcomes": "[\"Yes\", \"No\"]",
+            "closed": false
+        })
+    }
+
+    fn ids_of(row: &Value) -> Vec<String> {
+        serde_json::from_str(row["clobTokenIds"].as_str().unwrap()).unwrap()
+    }
+
+    /// PVT-2. Each row goes through the production field filter first (PV-T8).
+    #[test]
+    fn pvt2_market_protocol_reads_the_filtered_row() {
+        let read = |row: &Value| market_protocol(&pick_fields(row, &MARKET_FIELDS), &ids_of(row));
+        assert_eq!(read(&p1_v2_row()), Some(PolyProtocol::V2));
+        assert_eq!(read(&p1_v1_row()), Some(PolyProtocol::V1));
+
+        let mut no_positions = p1_v2_row();
+        no_positions.as_object_mut().unwrap().remove("positionIds");
+        assert_eq!(read(&no_positions), None);
+
+        let mut swapped = p1_v2_row();
+        swapped["positionIds"].as_array_mut().unwrap().swap(0, 1);
+        assert_eq!(read(&swapped), None);
+
+        let mut no_version = p1_v2_row();
+        no_version.as_object_mut().unwrap().remove("version");
+        assert_eq!(read(&no_version), None);
+    }
+
+    /// PVT-3. The parser carries the version through, and still returns a market whose version is
+    /// unknown: its books are wanted.
+    #[test]
+    fn pvt3_the_parser_keeps_a_market_with_an_unknown_protocol() {
+        let parse = |mut row: Value| {
+            row["id"] = json!("1");
+            row["groupItemTitle"] = json!("Dota 2");
+            row["orderPriceMinTickSize"] = json!(0.001);
+            let event = json!({
+                "id": "2",
+                "slug": "labor-of-love",
+                "markets": [pick_fields(&row, &MARKET_FIELDS)],
+            });
+            let now_s = iso8601_to_epoch("2026-12-25T00:00:00Z").unwrap();
+            let (details, skipped) = parse_market_detail_at(event, now_s).unwrap();
+            assert!(skipped.is_empty());
+            assert_eq!(details.len(), 1);
+            details[0].protocol
+        };
+        assert_eq!(parse(p1_v2_row()), Some(PolyProtocol::V2));
+        assert_eq!(parse(p1_v1_row()), Some(PolyProtocol::V1));
+
+        let mut unknown = p1_v2_row();
+        unknown["version"] = json!("v3");
+        assert_eq!(parse(unknown), None);
     }
 
     /// Links Stage 2: a market's own Gamma `slug` must survive the field filter, and becomes
